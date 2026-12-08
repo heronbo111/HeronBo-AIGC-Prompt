@@ -18,9 +18,8 @@ CORE_DIRS = (
     "references",
     "skills",
 )
-DOC_FILES = (
-    "docs/新机部署.md",
-)
+# 2026-11-27 起 docs/ 不进任何分发包：装机手册是给维护的人看的，
+# 用户机器上不该多出一堆说明文档；要查就去仓库里翻。
 
 # tools 下真正给 agent 跑提示词/拆片/部署用的文件。
 # 明确白名单，避免把打安装包、发布、签名、备份、GUI 产物一起带进去。
@@ -77,7 +76,7 @@ def selected_files() -> list[Path]:
         if p.is_file():
             files.append(Path(rel))
 
-    for rel in CORE_FILES + DOC_FILES:
+    for rel in CORE_FILES:
         add(rel)
 
     for d in CORE_DIRS:

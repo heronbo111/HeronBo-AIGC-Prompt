@@ -555,6 +555,50 @@ def electron_host(script):
     return None
 
 
+def doubao_cli_js():
+    """找豆包 CLI 的入口脚本：用户自己 npm 装的，或者安装包 runtime 里自带的那份。
+
+    2026-11-30 用户报「扫码登录成功，下边通道还是说没有 CLI」——那台机器没装 npm 版，
+    登录跑的是包里自带的 run.cjs，探测却只认 npm 版，等于自己登录了自己不认。
+    所以补上包内这条：{app}\\runtime\\node\\node_modules\\@bytedance\\doubao-cli\\scripts\\run.cjs
+    """
+    for root in (os.environ.get("APPDATA") or "", os.environ.get("LOCALAPPDATA") or ""):
+        if not root:
+            continue
+        p = os.path.join(root, "npm", "node_modules", "@bytedance",
+                         "doubao-cli", "scripts", "run.cjs")
+        if os.path.isfile(p):
+            return p
+    roots = []
+    if getattr(sys, "frozen", False):
+        try:
+            roots.append(os.path.dirname(os.path.abspath(sys.executable)))
+        except (OSError, ValueError):
+            pass
+    roots.append(HERE)
+    for st in roots:
+        p = st
+        for _ in range(5):
+            np = os.path.dirname(p)
+            if np == p:
+                break
+            p = np
+            c = os.path.join(p, "runtime", "node", "node_modules", "@bytedance",
+                             "doubao-cli", "scripts", "run.cjs")
+            if os.path.isfile(c):
+                return c
+    return ""
+
+
+def _probe_doubaocli():
+    js = doubao_cli_js()
+    if not js:
+        return False, "没找到豆包 CLI（安装包自带的应该在 runtime\\node 里；实在没有可以用 npm 装一份）"
+    if not node_exe():
+        return False, "豆包 CLI 找到了，但本机没有 node 跑不起来"
+    return True, js
+
+
 def lib_runner(script):
     """跑一个 Node CLI 脚本要用什么、带什么环境 → `(exe, env_extra)`。
 
@@ -624,7 +668,7 @@ def set_agent(key):
         if key not in rows:
             return False, "未知的 agent：%s" % key
         if not rows[key].get("found"):
-            return False, "这台机器上没找到 %s，先装上再选（它在「不可用通道」页里有装法）" % rows[key]["label"]
+            return False, "这台机器上没找到 %s，先装上再选（点开这条看装法）" % rows[key]["label"]
         # 2026-11-18 用户报「切成豆包通道、连通测试也过了，关掉创作台再开又变回别的通道」：
         # 根子就在这门禁——以前要求「选的那一刻当场就能用」，豆包正没开 / 没带端口时
         # ok 是 False，选择直接被拒、压根没写进配置，下次开就回到自动挑选。
@@ -991,7 +1035,7 @@ ADAPTERS = {
     "workbuddy": {"label": "WorkBuddy", "probe": _probe_workbuddy,
                   "proc": ["WorkBuddy.exe"],
                   "transcripts": [(".workbuddy", "projects", "*", "{sid}.jsonl")]},
-    "codex": {"label": "Codex CLI", "probe": _probe_codex, "proc": [],
+    "codex": {"label": "Codex", "probe": _probe_codex, "proc": [],
               "transcripts": [(".codex", "sessions", "*", "*", "rollout-*{sid}*.jsonl")]},
     # 豆包工作（2026-09-23 加；用户："企业统一要求采用豆包工作"）。**它没有 CLI**——
     # 只有 Electron 桌面端（`E:\DoubaoWork\app\DoubaoWork.exe`，Chrome/147）。所以走 CDP 桥：
@@ -1015,11 +1059,15 @@ ADAPTERS = {
     # ZCode：桌面端主进程参数里没有无头入口，但**安装目录里自带 CLI**（resources/glm/zcode.cjs），
     # 支持 `--prompt` 无头跑一条任务 —— 2026-09-15 实证找到（先前只查了桌面端参数白名单）。
     # 唯一前置：`~/.zcode/cli/config.json` 里要有显式 provider，否则报 "Model config is missing"。
-    "zcode": {"label": "ZCode CLI", "probe": _probe_zcode, "proc": ["ZCode.exe"],
+    "zcode": {"label": "ZCode", "probe": _probe_zcode, "proc": ["ZCode.exe"],
               # 2026-09-16 查实：ZCode 的 CLI 会话正文在 ~/.zcode/cli/rollout/model-io-<sess_xxx>.jsonl
               "transcripts": [(".zcode", "cli", "rollout", "model-io-{sid}.jsonl")]},
-    "dsh": {"label": "DSH（DeepSeek Harness）", "probe": _probe_dsh, "proc": [],
+    "dsh": {"label": "DeepSeek Harness", "probe": _probe_dsh, "proc": [],
             "transcripts": [], "weak": True},   # weak：命中 npx 缓存也算"找到"，别当已装
+    # 豆包 CLI（2026-11-27 加；用户："CLI 链接也检测不到通道"）。`doubao -p <提示词>`
+    # 是无头跑一条任务、输出后退出，正好当 agent 通道用；登录凭据跟「生成通道」共用一份。
+    "doubaocli": {"label": "豆包 CLI", "probe": _probe_doubaocli, "proc": [],
+                  "transcripts": []},
     # Claude Code（2026-09-16 加）：`claude -p` 无头跑，会话正文在 ~/.claude/projects/<cwd>/<sid>.jsonl。
     # **本机未实测**（作者机没装）；命令形状照官方文档：-p + --output-format stream-json --verbose。
     "claude": {"label": "Claude Code", "probe": _probe_claude, "proc": ["claude.exe"],
@@ -1050,6 +1098,8 @@ CHANNEL_GUIDE = {
                   "wire": "装完点「连通测试」；工作台自动认"},
         "claude": {"get": "npm i -g @anthropic-ai/claude-code（需要 Node.js）",
                    "wire": "装完点「连通测试」；工作台自动认"},
+        "doubaocli": {"get": "不用装——安装包自带 Node 和豆包 CLI，扫一次码登录就能用",
+                      "wire": "装完点「连通测试」；登录跟「生成通道」共用一次扫码"},
         "dsh": {"get": "npx @deepseek-ai/dsh 跑过一次（需要 Node.js）",
                 "wire": "装完点「连通测试」；工作台自动认"},
     },
@@ -1073,6 +1123,133 @@ CHANNEL_GUIDE = {
          "wire": "接不了无头通道（工作台调不动它），只能人机协作"},
     ],
 }
+
+# ── 图标网格用的完整名录（2026-11-28 用户要求：弹窗改成 gopeed 那种图标网格）───────
+# 为什么单独一份：ADAPTERS 只管"能不能探测到"，界面还要展示一批没内置适配的 agent
+# （IDE 类、别家 CLI）——它们的装法/接法/图标只能写在这里。前端按这个顺序铺格子，
+# 状态再和 list 里探到的结果合并：内置的 key 对得上 list，没内置的一律"这台电脑上没有"。
+# 字段：key / label / way（cli=命令行 / cdp=接管桌面端 / ide=编辑器里）/
+#       icon（public/agent-icons 下的文件名）/ get（怎么装）/ wire（怎么接）/
+#       cmd（接入命令，None＝不用写命令）/ wdesc（怎么跑）
+CHANNEL_GUIDE["catalog"] = [
+    {"key": "workbuddy", "label": "WorkBuddy", "way": "cli", "icon": "workbuddy.png", "builtin": True,
+     "get": "装 WorkBuddy 桌面端就行——它自带命令行，连 Node.js 都不用另装",
+     "wdesc": "用它桌面端自带的无头脚本跑，工作台直接把提示词喂进去",
+     "wire": "装完点「连通测试」，工作台自己就认了", "cmd": None},
+
+    {"key": "doubaowork", "label": "豆包工作", "way": "cdp", "icon": "doubaowork.png", "builtin": True,
+     "get": "装豆包工作官方桌面端（它没有命令行）",
+     "wdesc": "把桌面端拉起来、接管它界面，往聊天输入框灌提示词，再从它自己的会话里读结果",
+     "wire": "选好点「连通测试」；接不上时工作台会自己把它重启一次，对话都还在", "cmd": None},
+
+    {"key": "zcode", "label": "ZCode", "way": "cli", "icon": "zcode.png", "builtin": True,
+     "get": "装 ZCode 桌面端——安装目录里自带命令行",
+     "wdesc": "用安装目录里自带的那份命令行跑，一次一条",
+     "wire": "自动认；第一次用之前确认它自己的配置里已经选好模型",
+     "cmd": 'zcode --prompt "{prompt}" --mode yolo --json'},
+
+    {"key": "doubaocli", "label": "豆包 CLI", "way": "cli", "icon": "doubaocli.svg", "builtin": True,
+     "get": "不用装——安装包自带 Node 和豆包 CLI，扫一次码登录就能用",
+     "wdesc": "纯命令行跑，登录跟「生成通道」共用一次扫码",
+     "wire": "装完点「连通测试」；登录跟「生成通道」共用一次扫码",
+     "cmd": 'doubao -p "{prompt}"'},
+
+    {"key": "claude", "label": "Claude Code", "way": "cli", "icon": "claude.svg", "builtin": True,
+     "get": "npm i -g @anthropic-ai/claude-code（需要 Node.js）",
+     "wdesc": "纯命令行跑，结果按流式一段段吐回来",
+     "wire": "装完点「连通测试」，工作台自动认",
+     "cmd": 'claude -p "{prompt}" --output-format stream-json --verbose'},
+
+    {"key": "dsh", "label": "DeepSeek Harness", "way": "cli", "icon": "dsh.svg", "builtin": True,
+     "get": "npx @deepseek-ai/dsh 跑过一次（需要 Node.js）",
+     "wdesc": "用它的无头档跑一条任务，跑完退出",
+     "wire": "装完点「连通测试」，工作台自动认",
+     "cmd": 'dsh --profile headless --json "{prompt}"'},
+
+    {"key": "codex", "label": "Codex", "way": "cli", "icon": "codex.svg", "builtin": True,
+     "get": "npm i -g @openai/codex（需要 Node.js）",
+     "wdesc": "纯命令行跑，带 JSON 输出",
+     "wire": "装完点「连通测试」，工作台自动认",
+     "cmd": 'codex exec --json "{prompt}"'},
+
+    {"key": "gemini", "label": "Gemini", "way": "cli", "icon": "gemini.png",
+     "get": "npm i -g @google/gemini-cli",
+     "wdesc": "纯命令行跑，一条提示词换一段回复",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'gemini -p "{prompt}"'},
+
+    {"key": "qoder", "label": "Qoder", "way": "ide", "icon": "qoder.svg",
+     "get": "装 Qoder 桌面端（阿里做的 AI 编程编辑器，qoder.com）",
+     "wdesc": "在它自己的编辑器里开 Quest 模式，把整段任务丢进去让它自己拆着干",
+     "wire": "装完在编辑器里开 Quest 模式；工作台这边点「连通测试」认一下", "cmd": None},
+
+    {"key": "trae", "label": "Trae", "way": "ide", "icon": "trae.png",
+     "get": "装 Trae 桌面端（字节自家的 AI 编辑器，trae.ai）",
+     "wdesc": "在 Trae 里开 Builder 模式，工作台通过 MCP 把提示词递进去，它自己改文件",
+     "wire": "先在 Trae 里把 MCP 服务指到工作台，再回来点「连通测试」", "cmd": None},
+
+    {"key": "windsurf", "label": "Windsurf", "way": "ide", "icon": "windsurf.svg",
+     "get": "装 Windsurf 桌面端（原 Codeium）",
+     "wdesc": "在 Cascade 面板里接活，它自己分步改代码",
+     "wire": "装完在 Cascade 面板里开一次对话；工作台这边点「连通测试」", "cmd": None},
+
+    {"key": "cline", "label": "Cline", "way": "ide", "icon": "cline.svg",
+     "get": "在 VS Code 扩展市场里搜 Cline 装上",
+     "wdesc": "VS Code 里的侧边栏插件，选中文件后直接把任务交给它",
+     "wire": "装完在侧边栏点开 Cline 配好模型；工作台这边点「连通测试」", "cmd": None},
+
+    {"key": "githubcopilot", "label": "GitHub Copilot", "way": "ide", "icon": "githubcopilot.svg",
+     "get": "装 GitHub CLI（gh）再装 copilot 扩展，或者在编辑器里装 Copilot 插件",
+     "wdesc": "装了 gh 命令行的话，也能在终端里用 copilot 子命令跑",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'gh copilot suggest "{prompt}"'},
+
+    {"key": "kiro", "label": "Kiro", "way": "ide", "icon": "kiro.svg",
+     "get": "装 Kiro 桌面端（AWS 做的，kiro.dev）",
+     "wdesc": "按 spec 驱动的编辑器，先出规格再改代码",
+     "wire": "装完在 Kiro 里开一个 spec 任务；工作台这边点「连通测试」", "cmd": None},
+
+    {"key": "opencode", "label": "opencode", "way": "cli", "icon": "opencode.svg",
+     "get": "npm i -g opencode-ai",
+     "wdesc": "纯命令行跑",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'opencode run "{prompt}"'},
+
+    {"key": "cursor", "label": "Cursor", "way": "cli", "icon": "cursor.svg",
+     "get": "装 cursor-agent（官网一行安装脚本）",
+     "wdesc": "用 cursor-agent 这条命令行跑",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'cursor-agent -p "{prompt}"'},
+
+    {"key": "codebuddy", "label": "CodeBuddy", "way": "cli", "icon": "codebuddy.svg",
+     "get": "装 CodeBuddy（腾讯云代码助手）",
+     "wdesc": "纯命令行跑",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'codebuddy -p "{prompt}"'},
+
+    {"key": "aider", "label": "Aider", "way": "cli", "icon": "aider.png",
+     "get": "pip install aider-chat",
+     "wdesc": "纯命令行跑，改完文件直接写盘",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'aider --message "{prompt}" --yes'},
+
+    {"key": "goose", "label": "Goose", "way": "cli", "icon": "goose.svg",
+     "get": "装 block/goose（官网安装脚本）",
+     "wdesc": "纯命令行跑",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'goose run -t "{prompt}"'},
+
+    {"key": "roocode", "label": "Roo Code", "way": "ide", "icon": "roocode.svg",
+     "get": "在 VS Code 扩展市场搜 Roo Code 装上",
+     "wdesc": "VS Code 里的插件，一个任务一个任务地交给它",
+     "wire": "装完在侧边栏配好模型；工作台这边点「连通测试」", "cmd": None},
+
+    {"key": "amp", "label": "Amp", "way": "cli", "icon": "amp.svg",
+     "get": "npm i -g @sourcegraph/amp",
+     "wdesc": "Sourcegraph 做的命令行 agent，一条命令跑完一个任务",
+     "wire": "装完把下面这条命令填进工作台的通道配置",
+     "cmd": 'amp -x "{prompt}"'},
+]
 
 
 _RUN_CACHE = {"t": 0.0, "keys": [], "active": ""}
@@ -1623,6 +1800,19 @@ def build_cmd_for(key, prompt, session_id=None, cwd=None, permission_mode=None,
         if session_id:
             cmd += ["--resume", session_id]
         return cmd, "claude-json"
+    if key == "doubaocli":
+        js = doubao_cli_js()
+        if not js:
+            raise RuntimeError("豆包 CLI 不可用（安装包自带的 run.cjs 没找到，看看 runtime\\node 是不是被误删了）")
+        runner, _renv = lib_runner(js)
+        if not runner:
+            raise RuntimeError("豆包 CLI 找到了，但本机没有能跑它的 node")
+        # `doubao -p <提示词>`：跑完输出就退出；-C 是工作目录，必须排在 -p 前面
+        cmd = [runner, js]
+        if cwd:
+            cmd += ["-C", cwd]
+        cmd += ["-p", prompt]
+        return cmd, "text"
     if key == "doubaowork":
         # 豆包工作没有 CLI：走 CDP 桥（起客户端 → 灌 prompt → 从会话轨迹读答复）。
         # prompt 可能好几千字，**走临时文件**别塞 argv（Windows 命令行有长度上限，DSH 那条踩过引号被吃）。

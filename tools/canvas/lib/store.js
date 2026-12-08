@@ -3,6 +3,16 @@ const fsp = fs.promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { writeJsonAtomic, readJson, sha256, safeName } = require('./json-file');
+const { deriveVideo } = require('./video_preview');
+
+/* 用户级小开关放哪儿。
+   跟工作台一个规矩：先在 %LOCALAPPDATA%\HeronBoScoreTool 下，那地方换版本不会被清；
+   实在读不到环境变量再退回安装目录（老机器/权限异常时至少能跑）。 */
+function userDataDir(rootDir) {
+  const base = process.env.LOCALAPPDATA || process.env.XDG_CONFIG_HOME || '';
+  if (base) return path.join(base, 'HeronBoScoreTool');
+  return rootDir;
+}
 
 const MIME_EXT = {
   'image/png': 'png',
@@ -67,6 +77,11 @@ class Store {
     this.configFile = path.join(this.dataDir, 'config.json');
     this.mediaIndexFile = path.join(this.mediaDir, 'index.json');
     this.subjectFile = path.join(this.dataDir, 'subjects.json');
+    // 「向导看过了没」这类小开关，单独放用户目录。
+    // 为什么不跟 config.json 放一起：data 目录在安装位置，换版本会被整个换掉，
+    // 结果每次更新完又弹一遍向导（2026-11-23 用户反馈"每次打开都弹"）。
+    this.flagsFile = path.join(userDataDir(rootDir), 'canvas-flags.json');
+    this.flags = {};
     this.config = null;
     this.media = null;
     this.subjects = [];
@@ -76,6 +91,9 @@ class Store {
   async init() {
     await fsp.mkdir(this.canvasDir, { recursive: true });
     await fsp.mkdir(this.mediaDir, { recursive: true });
+    await fsp.mkdir(path.dirname(this.flagsFile), { recursive: true }).catch(() => {});
+    const flags = await readJson(this.flagsFile, {});
+    this.flags = flags && typeof flags === 'object' ? flags : {};
     let loaded = {};
     try {
       const text = await fsp.readFile(this.configFile, 'utf8');
@@ -100,6 +118,8 @@ class Store {
       gateway: { baseUrl: 'http://127.0.0.1:9090', apiKey: '' },
       gatewayStartScript: '',
       doubaoMode: 'doubaowork',
+      // 画布接入方式：cdp=纯 CDP 不开画布；manual=帮你把豆包和面板准备好，你自己点「打开画布」。
+      canvasEntry: 'manual',
       doubaoworkExe: '',
       downloadDir: path.join(this.dataDir, 'downloads'),
       theme: 'light',
@@ -109,6 +129,22 @@ class Store {
 
   getConfig() {
     return this.config;
+  }
+
+  /* 小开关读写（布尔字段）：目前只有「首次使用向导看过了没」。 */
+  getFlag(name) {
+    return Boolean(this.flags && this.flags[name] === true);
+  }
+
+  async setFlag(name, on) {
+    this.flags = { ...(this.flags || {}), [name]: Boolean(on) };
+    try {
+      await writeJsonAtomic(this.flagsFile, this.flags, { pretty: true });
+    } catch (error) {
+      // 用户目录写不进去不该让整个画布挂掉，最多下次再弹一遍
+      console.warn(`[flags] 写入失败（${error.message}）：${this.flagsFile}`);
+    }
+    return this.flags;
   }
 
   async updateConfig(patch) {
@@ -371,11 +407,15 @@ class Store {
 
   // ── 素材 ────────────────────────────────────────────────
 
-  async saveMedia(buffer, { mime = '', kind = '', url = '', name = '', w = 0, h = 0, duration = 0, source = 'generated' } = {}) {
+  async saveMedia(buffer, { mime = '', kind = '', url = '', name = '', w = 0, h = 0, duration = 0, source = 'generated', derive = true } = {}) {
     const digest = sha256(buffer);
     const existing = this.media.assets[digest];
     if (existing) {
       await this.persistMediaIndex();
+      // 老素材可能是在还没有封面这套逻辑时存进来的，路过就补齐。
+      if (derive && existing.kind === 'video' && (!existing.coverId || !existing.w)) {
+        await deriveVideo(this, existing).catch(() => {});
+      }
       return existing;
     }
     const guessedKind = kind || sniffKind(buffer, mime);
@@ -397,6 +437,8 @@ class Store {
     };
     this.media.assets[digest] = asset;
     await this.persistMediaIndex();
+    // 封面和预览做完再返回，调用方紧跟着就要把它们写进节点。
+    if (derive && asset.kind === 'video') await deriveVideo(this, asset).catch(() => {});
     return asset;
   }
 
@@ -407,6 +449,22 @@ class Store {
 
   getAsset(id) {
     return this.media.assets[String(id || '')] || null;
+  }
+
+  /* 节点里只存素材编号，卡片要的封面、能播的预览都在素材台账里。
+     读画布时顺手补齐：老节点不用重修，生成那边也不用每家都抄一遍字段。 */
+  decorateAssets(assets) {
+    if (!Array.isArray(assets)) return assets;
+    for (const ref of assets) {
+      const full = ref && this.getAsset(ref.id);
+      if (!full) continue;
+      if (full.coverId && !ref.coverId) ref.coverId = full.coverId;
+      if (full.previewId && !ref.previewId) ref.previewId = full.previewId;
+      if (!ref.w && full.w) ref.w = full.w;
+      if (!ref.h && full.h) ref.h = full.h;
+      if (!ref.duration && full.duration) ref.duration = full.duration;
+    }
+    return assets;
   }
 
   assetPath(asset) {

@@ -2,9 +2,33 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const fsp = fs.promises;
-const { grabLatest, baselineSrcs } = require('./cdp_grab');
+const { grabLatest, baselineSrcs, listPages } = require('./cdp_grab');
 const { DEFAULT_PRICING, estimatePoints } = require('./pricing');
 const builtin = require('./builtin-canvas');
+const cliBridge = require('./cli_bridge');
+
+/** 从文件头读宽高。没装解码库，就自己拆 JPEG/PNG 头——只为了卡片能显示正确尺寸。 */
+function probeSize(buffer) {
+  try {
+    if (!buffer || buffer.length < 24) return { w: 0, h: 0 };
+    if (buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) {
+      return { w: buffer.readUInt32BE(16), h: buffer.readUInt32BE(20) };
+    }
+    if (buffer[0] === 0xff && buffer[1] === 0xd8) {
+      let i = 2;
+      while (i + 9 < buffer.length) {
+        if (buffer[i] !== 0xff) { i += 1; continue; }
+        const marker = buffer[i + 1];
+        const len = buffer.readUInt16BE(i + 2);
+        if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+          return { h: buffer.readUInt16BE(i + 5), w: buffer.readUInt16BE(i + 7) };
+        }
+        i += 2 + len;
+      }
+    }
+  } catch { /* ignore */ }
+  return { w: 0, h: 0 };
+}
 
 /**
  * 生成任务队列。
@@ -42,6 +66,23 @@ class Lane {
   }
 }
 
+/**
+ * 引擎选择：显式指定优先，否则按配置里的 generator（默认 gateway，等 CLI 跑通再切）。
+ * cli = 豆包官方命令行；gateway = CDP 桥；builtin = 客户端内置画布。
+ */
+function engineOf(input, config) {
+  const asked = String((input && input.engine) || '').trim();
+  if (asked === 'builtin') return 'builtin';
+  if (asked === 'gateway' || asked === 'cdp') return 'gateway';
+  if (asked === 'cli') return 'cli';
+  // 默认走豆包官方命令行（doubao.exe）：整个过程不打开、不点击豆包客户端。
+  // CDP 那套要操作客户端界面，不能当默认——只有显式传 engine=gateway 才用。
+  const wanted = String((config && config.generator) || 'cli').trim();
+  if (wanted === 'cdp' || wanted === 'gateway') return 'gateway';
+  if (wanted === 'builtin') return 'builtin';
+  return 'cli';
+}
+
 class TaskManager {
   constructor({ store, getGateway, ledger = null, log = () => {} }) {
     this.store = store;
@@ -56,7 +97,7 @@ class TaskManager {
     const id = 't' + crypto.randomBytes(8).toString('hex');
     const task = {
       id,
-      engine: input.engine === 'builtin' ? 'builtin' : 'gateway',
+      engine: engineOf(input, this.store.getConfig() || {}),
       kind: input.kind === 'video' ? 'video' : 'image',
       canvasId: String(input.canvasId || ''),
       nodeId: String(input.nodeId || ''),
@@ -88,7 +129,7 @@ class TaskManager {
     task.message = task.kind === 'video'
       ? `排队中（视频任务单车道，前面还有 ${Math.max(0, ahead - 1)} 个）`
       : `排队中（前面还有 ${Math.max(0, ahead - 1)} 个）`;
-    lane.add(() => (task.engine === 'builtin' ? this.runBuiltin(task) : this.run(task))).catch((error) => this.fail(task, error));
+    lane.add(() => this.runTask(task)).catch((error) => this.fail(task, error));
     return task;
   }
 
@@ -117,6 +158,7 @@ class TaskManager {
       createdAt: task.createdAt,
       startedAt: task.startedAt,
       finishedAt: task.finishedAt,
+      progress: task.progress || 0,
       sessionSid: task.sessionSid || '',
       points: task.points || 0,
       pointsEstimated: Boolean(task.pointsEstimated),
@@ -193,6 +235,9 @@ class TaskManager {
         canvasId: task.canvasId,
         conversationId,
         title: conversationTitle,
+        // 画布没开就自己去找：按对话标题把画布产物点出来。用户不用再去豆包里
+        // 手动点「更多技能 → 打开画布」，点了生成就能往下走。
+        autoOpen: true,
       }, port);
       if (task.cancelled) return;
 
@@ -200,7 +245,13 @@ class TaskManager {
         task.message = task.kind === 'video' ? '在内置画布创建视频节点…' : '在内置画布创建图片节点…';
         const created = await builtin.createBuiltinGenerationNode(task.kind, port);
         itemId = (created.created && created.created[0] && created.created[0].id) || '';
-        if (!itemId) throw new Error('内置画布没有返回新节点 id');
+        if (!itemId) {
+          // 按钮点了、8 秒里一个节点都没多出来：多半是豆包那边画布根本没就绪。
+          // 别只说"没返回 id"——没人看得懂，也找不到该点哪。
+          const bad = new Error('豆包画布没建出新节点：先在豆包客户端把画布打开、能手动点出一个生成节点，再回来点生成。');
+          bad.code = 'canvas-no-new-node';
+          throw bad;
+        }
         task.builtinItemId = itemId;
       }
       if (task.cancelled) return;
@@ -230,11 +281,11 @@ class TaskManager {
         port,
         timeoutMs: task.kind === 'video' ? 600000 : 240000,
         intervalMs: 5000,
+        baseline,
       });
       if (task.cancelled) return;
       const node = waited.node || {};
       let media = (node.media || []).filter((entry) => entry && entry.src && !baseline.has(entry.src));
-      if (!media.length) media = (node.media || []).filter((entry) => entry && entry.src);
       if (!media.length) {
         const state = String(node.generationState || '').toLowerCase();
         throw new Error(`内置画布没有回传媒体（状态：${state || '未知'}）`);
@@ -280,6 +331,156 @@ class TaskManager {
     }
   }
 
+  runTask(task) {
+    if (task.engine === 'builtin') return this.runBuiltin(task);
+    if (task.engine === 'cli') return this.runCli(task);
+    return this.run(task);
+  }
+
+  /** 把画布节点上的参考素材 id 换成 CLI 能直接读的本机文件路径。 */
+  resolveRefFiles(task) {
+    const files = [];
+    const mediaDir = this.store.mediaDir;
+    for (const id of task.refAssetIds || []) {
+      try {
+        const asset = this.store.getAsset(id);
+        if (!asset) continue;
+        // 素材库实际文件名是 id 前 32 位，而 index.json 的 file 字段记的是完整 id，两个都要试。
+        const ext = path.extname(asset.file || '') || '.png';
+        const candidates = [
+          path.join(mediaDir, String(id).slice(0, 32) + ext),
+          path.join(mediaDir, String(asset.file || '')),
+        ].filter(Boolean);
+        const hit = candidates.find((item) => { try { return fs.existsSync(item); } catch { return false; } });
+        if (hit) files.push(hit);
+        else this.log(`[task] ${task.id} 参考素材找不到本地文件：${id}`);
+      } catch { /* 单个素材跳过 */ }
+    }
+    return files;
+  }
+
+  /**
+   * CLI 引擎：开一个豆包终端 agent 干活，拿回短链再下载落库。
+   * 不依赖客户端、不占 9333；失败就是失败，不拖累队列。
+   */
+  /**
+   * 命令行会一步步报状态。收到哪一步就把进度条推到对应位置——
+   * 这些是它真跑到的阶段，不是拿时间猜的。
+   */
+  readCliStage(task, stage, detail) {
+    const pct = { init: 8, writing: 30, tool: 55, result: 88 }[stage];
+    if (!pct || pct <= (task.progress || 0)) return;   // 只往前走，别来回跳
+    task.progress = pct;
+    if (stage === 'init') task.message = '已连上豆包，开始干活…';
+    else if (stage === 'writing') task.message = '豆包在构思画面…';
+    else if (stage === 'tool') task.message = '豆包在调工具出图…';
+    else task.message = '出结果了，正在取回…';
+  }
+
+  async runCli(task) {
+    if (task.cancelled) return;
+    task.status = 'running';
+    task.startedAt = Date.now();
+    task.progress = 0;
+    const config = this.store.getConfig() || {};
+    const kindText = task.kind === 'video' ? '视频' : '图片';
+    const workDir = path.join(this.store.dataDir, 'cli_runs', task.id);
+
+    try {
+      const refFiles = this.resolveRefFiles(task);
+      task.message = task.kind === 'video'
+        ? '豆包 CLI 正在生成视频（通常 1~5 分钟）…'
+        : '豆包 CLI 正在生成图片（通常 30 秒~2 分钟）…';
+
+      const prompt = cliBridge.buildPrompt(task, refFiles);
+      this.diag(`[task] ${task.id} CLI prompt:\n${prompt}`);
+
+      const timeoutMs = task.kind === 'video'
+        ? Number(config.cliVideoTimeoutMs) || 600000
+        : Number(config.cliImageTimeoutMs) || 300000;
+
+      const result = await cliBridge.runCli({
+        prompt,
+        workDir,
+        timeoutMs,
+        onStage: (stage, detail) => this.readCliStage(task, stage, detail),
+      });
+      if (task.cancelled) return;
+
+      if (!result.ok) {
+        const reasonText = {
+          cli_not_found: '找不到 doubao 命令行，请确认已安装豆包 CLI',
+          timeout: `豆包 CLI 超时（${Math.round(timeoutMs / 1000)} 秒）`,
+          no_url: '豆包 CLI 跑完了，但没输出结果链接',
+          exit_nonzero: `豆包 CLI 退出码 ${result.code}`,
+          spawn_failed: '豆包 CLI 启动失败',
+          child_error: '豆包 CLI 进程异常',
+        }[result.reason] || `豆包 CLI 失败（${result.reason || '未知'}）`;
+        throw new Error(reasonText);
+      }
+
+      task.status = 'downloading';
+      task.message = `CLI 返回 ${result.urls.length} 个结果，正在下载…`;
+
+      const assets = [];
+      for (const url of result.urls) {
+        if (task.cancelled) return;
+        try {
+          const downloaded = await cliBridge.downloadUrl(url);
+          const size = probeSize(downloaded.buffer);
+          const asset = await this.store.saveMedia(downloaded.buffer, {
+            mime: downloaded.mime || '',
+            kind: task.kind === 'video' ? 'video' : 'image',
+            url,
+            w: size.w,
+            h: size.h,
+            source: 'generated',
+          });
+          assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
+        } catch (error) {
+          this.log(`[task] ${task.id} CLI 结果下载失败（${url}）：${error.message}`);
+        }
+      }
+
+      // 链接被 CDN 限流、或者它压根没贴链接时，成品就在工作目录里，直接收下。
+      if (!assets.length && Array.isArray(result.files) && result.files.length) {
+        task.message = '命令行把成品放在本地，正在收下…';
+        for (const file of result.files) {
+          try {
+            const buffer = await fsp.readFile(file.path);
+            const size = probeSize(buffer);
+            const asset = await this.store.saveMedia(buffer, {
+              mime: '',
+              kind: task.kind === 'video' ? 'video' : 'image',
+              url: '',
+              w: size.w,
+              h: size.h,
+              source: 'generated',
+            });
+            assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
+          } catch (error) {
+            this.log(`[task] ${task.id} 本地成品入库失败（${file.path}）：${error.message}`);
+          }
+        }
+      }
+
+      if (!assets.length) throw new Error('豆包跑完了，但没拿到能用的成品（链接下不下来、本地也没有新文件）');
+
+      task.assets = assets;
+      task.status = 'done';
+      task.progress = 100;
+      task.message = `完成，CLI 生成 ${assets.length} 个${kindText}`;
+      task.finishedAt = Date.now();
+      this.settle(task, 'done');
+      await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
+      this.log(`[task] ${task.id} CLI 完成：${task.message}`);
+    } catch (error) {
+      if (task.cancelled) return;
+      this.fail(task, error);
+      await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+    }
+  }
+
   async persistCanvas(task) {
     if (!task.canvasId || !task.nodeId) return;
     const canvas = await this.store.readCanvas(task.canvasId);
@@ -303,6 +504,8 @@ class TaskManager {
     const gateway = this.getGateway();
     let baseline = null;
     let watchPort = 9333;
+    let sessionWatch = null;
+    let sessionBaseMap = null;
 
     try {
       const refKey = await this.prepareRef(task, gateway);      if (task.cancelled) return;
@@ -322,7 +525,10 @@ class TaskManager {
       if (gateway.kind === 'doubaowork') {
         watchPort = port;
         baseline = await baselineSrcs({ port, sid }).catch(() => new Set());
-        watcher = (async () => {
+        // 基线一个都没读到，说明这会儿页面根本渲染不出来——这时开看守只会把旧图当新图抓，
+        // 宁可不看，让桥自己去等结果（等不到就明确报失败，别假装成功）。
+        if (baseline && baseline.size) {
+          watcher = (async () => {
           for (let i = 0; i < 70; i += 1) {
             await new Promise((resolve) => setTimeout(resolve, 5000));
             if (task.cancelled) return null;
@@ -330,32 +536,43 @@ class TaskManager {
             if (got && got.length) return got;
           }
           return null;
-        })();
+          })();
+        }
+        // 会话条数基线：必须在桥发消息之前拍，之后"多出来的那条"才是本轮。
+        sessionBaseMap = await this.sessionBase(gateway, port, task.canvasId).catch(() => null);
       }
       const bridge = (async () => (task.kind === 'video'
         ? gateway.generateVideo({ prompt: task.prompt, ratio: task.ratio, refKey, canvasId: task.canvasId, duration: task.duration, quality: task.quality, model: task.model })
         : gateway.generateImage({ prompt: task.prompt, ratio: task.ratio, refKey, canvasId: task.canvasId, quality: task.quality, count: task.count, model: task.model })))();
+
+      // 第三路：从提交起就盯会话记录。桥在页面上常常等到七八分钟还看不见图，
+      // 而豆包那边两三分钟就出片了，中间这几分钟干等着最亏。
+      sessionWatch = this.watchSession(task, gateway, port, 10 * 60 * 1000, sessionBaseMap).catch(() => false);
+
       let payload = null;
       let grabbed = null;
       let bridgeError = null;
-      if (watcher) {
-        // 桥接失败不立刻判死刑：看守还在跑，可能已经抓到图了。
-        const winner = await Promise.race([
-          bridge.then((data) => ({ from: 'bridge', data }), (error) => ({ from: 'bridge-error', error })),
-          watcher.then((list) => (list && list.length ? { from: 'grab', list } : new Promise(() => {}))),
-        ]);
-        if (winner.from === 'grab') {
-          grabbed = winner.list;
-        } else if (winner.from === 'bridge-error') {
-          bridgeError = winner.error;
-          const late = await watcher;
-          if (late && late.length) grabbed = late;
-          else throw bridgeError;
-        } else {
-          payload = winner.data;
-        }
+      const racers = [
+        bridge.then((data) => ({ from: 'bridge', data }), (error) => ({ from: 'bridge-error', error })),
+      ];
+      if (watcher) racers.push(watcher.then((list) => (list && list.length ? { from: 'grab', list } : new Promise(() => {}))));
+      racers.push(sessionWatch.then((ok) => (ok ? { from: 'session' } : new Promise(() => {}))));
+      const winner = await Promise.race(racers);
+
+      if (winner.from === 'session') {
+        // 会话记录这一路已经连资产和画布节点一起写完了，直接交差。
+        return;
+      }
+      if (winner.from === 'grab') {
+        grabbed = winner.list;
+      } else if (winner.from === 'bridge-error') {
+        bridgeError = winner.error;
+        const late = watcher ? await watcher : null;
+        if (late && late.length) grabbed = late;
+        else if (await sessionWatch) return;
+        else throw bridgeError;
       } else {
-        payload = await bridge;
+        payload = winner.data;
       }
       let payloadJson = '';
       try { payloadJson = JSON.stringify(payload); } catch { payloadJson = '<unserializable>'; }
@@ -389,6 +606,8 @@ class TaskManager {
         task.sessionSid = chatSid;
         try { if (gateway.rememberSession) gateway.rememberSession(task.canvasId, chatSid); } catch { /* ignore */ }
         this.settle(task, 'done');
+        // 后端自己把结果写回画布节点：以前只靠前端轮询 applyTask，画布页一关/一卡结果就丢在素材库里。
+        await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
         this.log(`[task] ${task.id} 完成（直连取回）：${task.message}`);
         return;
       }
@@ -454,6 +673,8 @@ class TaskManager {
       task.finishedAt = Date.now();
       try { if (gateway.sessionSidFor) task.sessionSid = gateway.sessionSidFor(task.canvasId) || ''; } catch { /* ignore */ }
       this.settle(task, 'done');
+      // 同上：后端回写，保证纯 API 调用也能闭环。
+      await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
       this.log(`[task] ${task.id} 完成：${task.message}`);
     } catch (error) {
       if (task.cancelled) return;
@@ -484,14 +705,140 @@ class TaskManager {
             task.finishedAt = Date.now();
             task.sessionSid = (late[0] && late[0].chatSid) || task.sessionSid || '';
             this.settle(task, 'done');
+            await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
             this.diag(`[task] ${task.id} 桥接失败后补抓成功：${assets.length} 个`);
             this.log(`[task] ${task.id} 补抓成功：${task.message}`);
             return;
           }
         }
       }
+      // 桥报错了但会话看守还在跑：让它先收（豆包那边可能刚好刚出片）。
+      if (sessionWatch && await sessionWatch) return;
+      if (await this.watchSession(task, gateway, watchPort, 300000, sessionBaseMap).catch(() => false)) return;
       this.fail(task, error);
+      // 失败也要落到节点上，否则画布上永远停在「生成中」。
+      await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
     }
+  }
+
+  /** 可能是本次任务会话的那几个：画布记着的 + 客户端当前开着的会话页。 */
+  async sessionCandidates(gateway, port, canvasId) {
+    const list = [];
+    let bound = '';
+    try { bound = gateway && gateway.sessionSidFor ? gateway.sessionSidFor(canvasId) || '' : ''; } catch { /* ignore */ }
+    if (bound) list.push(bound);
+    // 画布没记住会话号（上一轮失败时不会记），就从客户端当前开着的会话页里拿：
+    // 桥发消息一定是在某个会话页里发的，页面地址里那串数字就是会话号。
+    if (port) {
+      try {
+        const pages = await listPages(port);
+        for (const page of pages) {
+          const m = String(page.url || '').match(/chat\/(\d{10,})/);
+          if (m && !list.includes(m[1])) list.push(m[1]);
+        }
+      } catch { /* ignore */ }
+    }
+    return list;
+  }
+
+  /** 提交前记下每个会话已经有多少条：之后只有"变多了"才算本轮，免把上一轮的图当成新的。 */
+  async sessionBase(gateway, port, canvasId) {
+    const base = {};
+    const exe = cliBridge.resolveCliExe();
+    if (!exe) return base;
+    for (const sid of await this.sessionCandidates(gateway, port, canvasId)) {
+      const result = await cliBridge.exportRows(exe, sid).catch(() => null);
+      base[sid] = ((result && result.rows) || []).length;
+    }
+    return base;
+  }
+
+  /** 扫一遍会话记录，看这次任务的回复有没有落地。命中返回 {sid, url}。 */
+  async sessionHit(task, gateway, port, base) {
+    if (!gateway || gateway.kind !== 'doubaowork') return null;
+    const exe = cliBridge.resolveCliExe();
+    if (!exe) return null;
+
+    const candidates = await this.sessionCandidates(gateway, port, task.canvasId);
+    if (!candidates.length) return null;
+
+    const needle = String(task.prompt || '').replace(/@\S+/g, '').replace(/\s+/g, '').slice(0, 10);
+    for (const sid of candidates) {
+      const result = await cliBridge.exportRows(exe, sid).catch(() => null);
+      const rows = (result && result.rows) || [];
+      // 提交前就有的那几条不算：本轮一定是在基线之后多出来的。
+      if (base && Number.isFinite(base[sid]) && rows.length <= base[sid]) continue;
+      const last = rows[rows.length - 1];
+      const answer = String((last && last.response) || '');
+      if (!answer) continue;
+      const urls = cliBridge.pickUrls(cliBridge.extractUrls(answer));
+      if (!urls.length) continue;
+      // 认"哪条是本轮"：最后一条的提问里得有这次的字。对不上就是别的会话，跳过。
+      if (needle && !String((last && last.query) || '').replace(/\s+/g, '').includes(needle)) continue;
+      return { sid, url: urls[urls.length - 1] };
+    }
+    return null;
+  }
+
+  /** 把会话里那条结果下载进来、记账、写回节点。成了返回 true。 */
+  async takeSessionHit(task, gateway, hit) {
+    task.status = 'downloading';
+    task.message = '从会话记录取回结果…';
+    // 桥可能还在原地傻等，掐掉它，别把后面的任务堵住。
+    try { if (gateway.abortCurrent) gateway.abortCurrent(); } catch { /* ignore */ }
+    let asset = null;
+    try {
+      const got = await cliBridge.downloadUrl(hit.url);
+      const size = probeSize(got.buffer);
+      asset = await this.store.saveMedia(got.buffer, {
+        mime: got.mime || '',
+        kind: task.kind,
+        url: hit.url,
+        w: size.w,
+        h: size.h,
+        source: 'collected',
+      });
+    } catch (error) {
+      this.log(`[task] ${task.id} 会话里的链接下载失败：${error.message}`);
+      return false;
+    }
+    if (!asset) return false;
+
+    task.assets = [{ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration }];
+    task.status = 'done';
+    task.error = '';
+    task.message = `完成，生成 1 个${task.kind === 'video' ? '视频' : '图片'}（会话记录取回）`;
+    task.finishedAt = Date.now();
+    task.sessionSid = hit.sid;
+    try { if (gateway.rememberSession) gateway.rememberSession(task.canvasId, hit.sid); } catch { /* ignore */ }
+    this.settle(task, 'done');
+    await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
+    this.log(`[task] ${task.id} 会话取回成功：${hit.sid} ${hit.url}`);
+    return true;
+  }
+
+  /**
+   * 从提交那一刻起就一直盯着会话记录：豆包一出片就拿回来，不等桥。
+   * 每 20 秒问一次（导出一次两秒上下，不花点数），最多盯 deadlineMs 那么久。
+   */
+  async watchSession(task, gateway, port, deadlineMs, base) {
+    if (!gateway || gateway.kind !== 'doubaowork') return false;
+    if (!cliBridge.resolveCliExe()) return false;
+    const startedAt = Date.now();
+    let saidOnce = false;
+    while (Date.now() - startedAt < deadlineMs) {
+      await new Promise((resolve) => setTimeout(resolve, 20000));
+      if (task.cancelled) return false;
+      if (task.status === 'done' || task.status === 'error') return false;   // 别人先收了，别抢
+      let hit = null;
+      try { hit = await this.sessionHit(task, gateway, port, base); } catch { hit = null; }
+      if (!hit) {
+        if (!saidOnce) { saidOnce = true; task.message = '页面里还没看到结果，盯着会话记录…'; }
+        continue;
+      }
+      if (await this.takeSessionHit(task, gateway, hit)) return true;
+    }
+    return false;
   }
 
   fail(task, error) {

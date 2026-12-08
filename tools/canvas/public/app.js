@@ -1150,7 +1150,7 @@ function renderNodeBody(node, el = S.els.get(node.id), force = false) {
         item.innerHTML = `<img src="${mediaUrl(asset.coverId)}" loading="lazy" decoding="async" draggable="false" alt="">
           <span class="play-badge"><i>▶</i></span>`;
       } else {
-        item.innerHTML = `<video src="${mediaUrl(asset.id)}" preload="none" muted playsinline loop></video>
+        item.innerHTML = `<video src="${mediaUrl(asset.id)}" preload="metadata" muted playsinline loop></video>
           <span class="play-badge"><i>▶</i></span>`;
       }
     } else {
@@ -2642,7 +2642,7 @@ function renderGenerateInspector(body, node) {
       <div class="asset-strip">${node.assets.slice(0, 9).map((asset) => `
         <div class="asset-thumb" data-asset="${asset.id}">
           ${asset.kind === 'video'
-            ? (asset.coverId ? `<img src="${mediaUrl(asset.coverId)}" loading="lazy" alt="">` : `<video src="${mediaUrl(asset.id)}" preload="none" muted></video>`)
+            ? (asset.coverId ? `<img src="${mediaUrl(asset.coverId)}" loading="lazy" alt="">` : `<video src="${mediaUrl(asset.id)}" preload="metadata" muted></video>`)
             : `<img src="${mediaUrl(asset.id)}" loading="lazy" alt="">`}
           <button title="下载">⤓</button>
         </div>`).join('')}</div>
@@ -2795,7 +2795,7 @@ function renderUploadInspector(body, node) {
     ${asset ? `<div class="upload-row">
       <div class="upload-thumb${asset.kind === 'audio' ? ' audio' : ''}">
         ${asset.kind === 'video'
-          ? `<video src="${mediaUrl(asset.id)}" preload="metadata" controls muted></video>`
+          ? `<video src="${mediaUrl(asset.previewId || asset.id)}" preload="metadata" controls muted></video>`
           : asset.kind === 'audio'
             ? `<audio src="${mediaUrl(asset.id)}" controls preload="metadata"></audio>`
             : `<img src="${mediaUrl(asset.id)}" alt="">`}
@@ -2839,6 +2839,8 @@ function renderTextInspector(body, node) {
       <button class="btn danger" id="delText">删除节点</button>
       <button class="btn" id="mkImage">接到图片节点</button>
       <button class="btn primary" id="mkVideo">接到视频节点</button>
+      <button class="btn" id="mkStoryboard" title="按文案里写好的镜头，每镜出一张首帧图和一个视频节点">按镜头拆分镜</button>
+      <button class="btn" id="mkSheet" title="把各镜头已生成的首帧拼成一张总览图">拼分镜总览</button>
     </div>`;
 
   const textarea = $('#textBody', body);
@@ -2858,7 +2860,83 @@ function renderTextInspector(body, node) {
   };
   $('#mkImage').addEventListener('click', () => spawn('image'));
   $('#mkVideo').addEventListener('click', () => spawn('video'));
+  $('#mkStoryboard').addEventListener('click', async () => {
+    const text = textarea.value.trim();
+    if (!text) return toast('先把分镜文案写进来');
+    const btn = $('#mkStoryboard');
+    btn.disabled = true;
+    try {
+      const result = await api('/api/storyboard/parse', { method: 'POST', body: { text } });
+      const shots = result.shots || [];
+      if (!shots.length) {
+        return toast('没认出镜头标记。用【0-6秒】画面…旁白：「…」，或者「镜头1：画面…」这种写法');
+      }
+      const preamble = result.preamble || '';
+      const ratio = /9\s*[:：]\s*16|竖屏/.test(preamble) ? '9:16' : '16:9';
+      const nodes = [];
+      // 图片节点全放前面、视频节点全放后面，建出来时图和对应视频会在同一行。
+      shots.forEach((shot, i) => {
+        nodes.push({
+          key: `s${i}`, kind: 'image', ratio,
+          title: `${shot.label}首帧${shot.duration ? ` · ${shot.duration}s` : ''}`,
+          prompt: [preamble, shot.description, '单帧画面，不要字幕和文字'].filter(Boolean).join('\n'),
+        });
+      });
+      shots.forEach((shot, i) => {
+        nodes.push({
+          key: `v${i}`, kind: 'video', ratio, ref: `s${i}`,
+          title: `${shot.label}视频`,
+          duration: shot.duration || undefined,
+          prompt: shot.description + (shot.narration ? `\n旁白：「${shot.narration}」` : ''),
+        });
+      });
+      const { created } = applyAgentPlan({ nodes });
+      // 记住这次拆出来的镜头和图片节点，等首帧出来好直接拼总览。
+      node.shotPlan = {
+        shots: shots.map((s) => ({ label: s.label, duration: s.duration, narration: s.narration })),
+        imageNodeIds: created.filter((n) => n.kind === 'image').map((n) => n.id),
+      };
+      saveSoon();
+      toast(`按文案拆成 ${shots.length} 个镜头：每镜一张首帧图 + 一个视频节点，逐个点生成就行`);
+    } catch (error) {
+      toast('拆镜失败：' + (error.message || error));
+    } finally {
+      btn.disabled = false;
+    }
+  });
   $('#delText').addEventListener('click', () => deleteNode(node.id));
+  $('#mkSheet').addEventListener('click', async () => {
+    const plan = node.shotPlan;
+    if (!plan || !Array.isArray(plan.imageNodeIds) || !plan.imageNodeIds.length) {
+      return toast('先点「按镜头拆分镜」，再来拼总览');
+    }
+    const items = [];
+    plan.imageNodeIds.forEach((id, i) => {
+      const shotNode = S.nodeById.get(id);
+      const asset = shotNode && shotNode.assets && shotNode.assets[0];
+      if (asset) items.push({ assetId: asset.id, ...(plan.shots[i] || {}) });
+    });
+    if (!items.length) return toast('这些镜头还没有首帧图，先在图片节点点生成');
+    const btn = $('#mkSheet');
+    btn.disabled = true;
+    try {
+      const result = await api('/api/storyboard/sheet', {
+        method: 'POST',
+        body: { title: `${node.title} · 分镜总览`, items },
+      });
+      const asset = result.asset;
+      const child = createNode('image', { x: node.x, y: node.y + 420 }, { title: '分镜总览' });
+      child.assets = [{ id: asset.id, kind: 'image', w: asset.w, h: asset.h }];
+      renderNodeBody(child);
+      markDirty();
+      saveSoon();
+      toast(`总览图拼好了，${items.length} 个镜头`);
+    } catch (error) {
+      toast('拼图失败：' + (error.message || error));
+    } finally {
+      btn.disabled = false;
+    }
+  });
 }
 
 function beginTyping(node) {
@@ -3123,10 +3201,11 @@ async function runNode(node) {
     finalPrompt += `\n\n参考文案（${source.title}）：\n${source.text.trim()}`;
   }
 
-  // 「纯 CDP · 不开画布」：不走内置画布，直接把提示词送进豆包会话，从会话里取回成品。
-  // 这条链路完全不碰画布 tab，是推广给没有画布权限的同事时唯一能用的生成方式。
-  if ((S.config || {}).canvasEntry === 'cdp') {
-    await runNodeViaCdp(node, finalPrompt, refAssetIds);
+  // 默认走豆包命令行生成：不开客户端、不点界面，成图由命令行回传。
+  // 想看着客户端自己操作的话随时能打开它，本流程不会去抢。
+  // 只有生成方式显式选了「豆包内置画布」才走下面那条（那条要动客户端界面）。
+  if ((S.config || {}).generator !== 'builtin') {
+    await runNodeViaCli(node, finalPrompt, refAssetIds);
     return;
   }
 
@@ -3181,6 +3260,14 @@ async function runNode(node) {
     if (skipped.length) toast(`已准备；${skipped.join('、')} 没有可用图片，未作为参考`, 'bad');
     openBridgeConfirm(node, prepared);
   } catch (error) {
+    // 画布这条路卡住了就换条路：直接把提示词发进豆包对话，让它自己生成。
+    // 2026-11-23 用户反馈：这版豆包画布经常开不出来，不能因此生成不了东西。
+    if (isCanvasBlocked(error)) {
+      toast('内置画布没打开，这次改成命令行生成', 'ok');
+      console.warn('[canvas] 画布不可用，自动改走命令行：' + error.message);
+      await runNodeViaCli(node, finalPrompt, refAssetIds);
+      return;
+    }
     node.status = 'error';
     node.statusText = error.message;
     renderNodeStatus(node);
@@ -3188,6 +3275,15 @@ async function runNode(node) {
     markDirty();
     toast(error.message, 'bad');
   }
+}
+
+/** 这条报错是不是「画布那边没就绪」造成的——是的话就改走对话生成，别让用户卡死。 */
+function isCanvasBlocked(error) {
+  const text = String((error && error.message) || '');
+  const code = String((error && error.code) || '');
+  return ['canvas-not-open', 'canvas-no-new-node', 'canvas-button-grey', 'canvas-need-open', 'canvas-hidden', 'no-flow']
+    .some((item) => code === item)
+    || /内置画布|画布|读不到当前豆包会话/.test(text);
 }
 
 function bridgePlanLine(plan) {
@@ -3254,12 +3350,12 @@ function openBridgeConfirm(node, prepared) {
 }
 
 /**
- * 纯 CDP 通道：不打开内置画布，直接把提示词和参考素材送进豆包会话生成，
- * 再由网关把成品取回来落进节点。这是「不开画布」模式下唯一的生成路径。
+ * 命令行通道：把提示词交给 doubao.exe 跑，成品从会话记录里取回来落进节点。
+ * 全程不打开、不点击、不切换豆包客户端，CDP 只在内置画布那条路才用到。
  */
-async function runNodeViaCdp(node, prompt, refAssetIds) {
+async function runNodeViaCli(node, prompt, refAssetIds) {
   node.status = 'queued';
-  node.statusText = '提交到豆包会话…';
+  node.statusText = '交给豆包命令行…';
   node.updatedAt = Date.now();
   node.bridgePrompt = prompt;
   renderNodeStatus(node);
@@ -3270,7 +3366,8 @@ async function runNodeViaCdp(node, prompt, refAssetIds) {
     const { task } = await api('/api/generate', {
       method: 'POST',
       body: {
-        // 用本地画布 id 做会话 key：与内置画布那套会话完全隔离，换机器也不会指到别人的会话。
+        engine: 'cli',
+        // 用本地画布 id 做会话 key，换机器也不会指到别人的会话。
         canvasId: (S.doc && S.doc.id) || 'local',
         nodeId: node.id,
         kind: node.kind,
@@ -3459,7 +3556,9 @@ function applyTask(node, task) {
     return;
   }
   node.status = task.status === 'queued' ? 'queued' : 'running';
-  node.statusText = task.message;
+  // 后端报了多少就显示多少；没报的（旧任务）照旧让进度环按时间估。
+  node.statusText = task.progress ? `${task.message} · ${task.progress}%` : task.message;
+  node.taskProgress = task.progress || 0;
   if (task.sessionSid) node.lastSessionSid = task.sessionSid;
   renderNodeStatus(node);
   updateInspectorTask(node);
@@ -3678,7 +3777,7 @@ function renderLightbox() {
     + (asset.kind === 'video' && asset.duration ? ' · ' + fmtDuration(asset.duration) : '');
   const stage = $('#lightboxStage');
   stage.innerHTML = asset.kind === 'video'
-    ? `<video src="${mediaUrl(asset.id)}" controls autoplay playsinline></video>`
+    ? `<video src="${mediaUrl(asset.previewId || asset.id)}" controls autoplay playsinline></video>`
     : `<img src="${mediaUrl(asset.id)}" alt="">`;
   $('#lightboxNav').innerHTML = assets.map((entry, index) => `
     <button data-i="${index}" title="${entry.kind === 'video' ? '视频' : '图片'} ${index + 1}" style="opacity:${index === S.lightbox.index ? 1 : .55}">
@@ -3709,13 +3808,24 @@ async function refreshGateway() {
     const status = await api('/api/gateway/status' + (S.doc ? '?canvasId=' + encodeURIComponent(S.doc.id) : ''));
     S.gateway = status;
     const mode = status.mode === 'doubaowork';
+    const cliMode = status.mode === 'cli';
     const ok = status.ok;
     const authError = status.authError === true;
     const login = status.login || {};
     const loginKnown = login.known === true;
     const loggedIn = loginKnown ? login.loggedIn === true : null;
 
-    if (mode) {
+    if (cliMode) {
+      pill.classList.toggle('bad', !ok);
+      pill.querySelector('.dot').className = 'dot ' + (ok ? (loggedIn === false ? 'wait' : 'ok') : 'bad');
+      pill.querySelector('span').textContent = !ok ? '豆包 CLI 不可用' : loggedIn === false ? '豆包 CLI 待登录' : '豆包 CLI 已就绪';
+      card.innerHTML = `
+        <div class="gateway-line"><i class="dot ${ok ? 'ok' : 'bad'}"></i><span><b>${ok ? '已连接' : '不可用'}</b> · 豆包 CLI</span></div>
+        <div style="margin-top:6px;line-height:1.55">${ok
+          ? '对话和生成都走本机豆包命令行，不用开着豆包工作客户端。'
+          : (status.error || '没找到豆包命令行：先装好并登录')}</div>
+        <button class="side-action" data-prepare-canvas>${S.config && S.config.canvasEntry === 'manual' ? '准备画布入口' : '打开内置画布'}</button>`;
+    } else if (mode) {
       pill.classList.toggle('bad', !ok);
       pill.querySelector('.dot').className = 'dot ' + (ok ? (loggedIn ? 'ok' : 'wait') : 'bad');
       pill.querySelector('span').textContent = !ok
@@ -4262,6 +4372,7 @@ function applyAgentPlan(plan) {
       prompt: item.kind === 'text' ? '' : item.prompt,
       text: item.kind === 'text' ? item.text : '',
       ratio: item.ratio || '16:9',
+      params: item.duration ? { duration: item.duration } : undefined,
       status: 'idle',
       statusText: '',
       assets: [],
@@ -4853,11 +4964,13 @@ function openSettings() {
     await refreshGateway();
     const login = (S.gateway && S.gateway.login) || {};
     status.className = 'set-status ' + (S.gateway && S.gateway.ok ? (login.loggedIn ? 'ok' : '') : 'bad');
-    status.textContent = S.gateway && S.gateway.mode === 'doubaowork'
-      ? (S.gateway.ok
-        ? (login.loggedIn ? '豆包工作客户端已登录' : '客户端在线，但还没登录')
-        : '没连上豆包工作客户端：' + (S.gateway.error || '点「启动 / 打开豆包工作」'))
-      : (S.gateway && S.gateway.ok ? '网关已连接' : '连不上网关');
+    status.textContent = S.gateway && S.gateway.mode === 'cli'
+      ? (S.gateway.ok ? '豆包 CLI 已就绪，对话和生成都走命令行' : (S.gateway.error || '豆包 CLI 不可用'))
+      : S.gateway && S.gateway.mode === 'doubaowork'
+        ? (S.gateway.ok
+          ? (login.loggedIn ? '豆包工作客户端已登录' : '客户端在线，但还没登录')
+          : '没连上豆包工作客户端：' + (S.gateway.error || '点「启动 / 打开豆包工作」'))
+        : (S.gateway && S.gateway.ok ? '网关已连接' : '连不上网关');
   });
   $('#browseDoubao', body)?.addEventListener('click', async () => {
     const file = await window.heronbo.chooseFile({
@@ -4948,6 +5061,9 @@ function updateBrandLine() {
 function maybeShowOnboarding() {
   if (S.onboardChecked) return;
   S.onboardChecked = true;
+  // 服务端记着「看过了」就不再打扰。以前只看浏览器本地，地址一变（换端口/换版本）
+  // 本地就空了，于是每次打开又弹一遍——2026-11-23 用户就是被这个烦到的。
+  if ((S.config || {}).onboardSeen === true) return;
   try {
     if (localStorage.getItem('heronbo:onboarded') === '1') return;
   } catch { /* ignore */ }
@@ -5023,10 +5139,11 @@ function updateOnboardingStatus() {
 }
 
 function closeOnboarding() {
-  try {
-    if ($('#obDontShow').checked) localStorage.setItem('heronbo:onboarded', '1');
-    else localStorage.removeItem('heronbo:onboarded');
-  } catch { /* ignore */ }
+  // 看一次就够了：关掉就记上，以后不再自动弹；想再看去设置里点「首次使用向导」。
+  // 两处都记：服务端是权威（换地址/换版本都不丢），本地存一份省一次请求。
+  try { localStorage.setItem('heronbo:onboarded', '1'); } catch { /* ignore */ }
+  if (S.config) S.config.onboardSeen = true;
+  api('/api/config', { method: 'PATCH', body: { onboardSeen: true } }).catch(() => null);
   $('#onboardMask').classList.add('hidden');
   $('#onboardModal').classList.add('hidden');
 }

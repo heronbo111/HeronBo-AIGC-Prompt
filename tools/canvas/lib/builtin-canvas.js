@@ -636,7 +636,8 @@ function jsString(value) {
 async function openBuiltinCanvas(options = {}, port = DEFAULT_PORT) {
   const canvasId = String(options.canvasId || '').trim();
   const conversationId = String(options.conversationId || '').trim();
-  if (!canvasId) throw new Error('openBuiltinCanvas 缺少 canvasId');
+  // 没有 canvasId 不是死路：对话里的画布产物还在，能按标题把它点出来。
+  // 只有 conversationId 是必需的，没它不知道该在哪个对话里找。
   if (!conversationId) throw new Error('openBuiltinCanvas 缺少 conversationId');
   const scopeId = String(options.scopeId || conversationId);
   const title = String(options.title || '').trim();
@@ -659,6 +660,8 @@ async function openBuiltinCanvas(options = {}, port = DEFAULT_PORT) {
       navigation = { ok: false, error: String(error) };
     }
   }
+  // 有 id 才能激活旧 tab / 让 tab service 建新 tab；没 id 直接跳到下面按标题找产物。
+  if (canvasId) {
   const activateExpression = ACTIVATE_EXISTING_CANVAS_EXPR.replace('__CANVAS_ID__', jsString(canvasId));
   let activated = null;
   try {
@@ -691,6 +694,7 @@ async function openBuiltinCanvas(options = {}, port = DEFAULT_PORT) {
   }
   if (tabResult && tabResult.ok) {
     return { ...tabResult, via: 'tab-service', navigation };
+  }
   }
   const artifactExpression = OPEN_BY_ARTIFACT_EXPR
     .replace('__TITLE__', jsString(title));
@@ -836,20 +840,39 @@ async function ensureBuiltinCanvas(options = {}, port = DEFAULT_PORT) {
     }
   }
   let state = null;
-  // 没有 canvasId 就没法「自动打开哪张画布」，只能读已经开着的画布。
-  // 别人的机器上画布 id 可能读不出来（页面结构差异），此时不该把生成拦死：
-  // 画布开着就照常往里写，没开才提示用户手动点一次。
+  // 没有 canvasId 时：先看画布是不是已经开着；没开就按对话标题去对话里找画布产物，
+  // 能点出来就点出来（这就是"自动帮你打开"那一步），实在找不到才让用户手动点。
   if (!options.canvasId) {
     state = await readBuiltinState(port).catch((error) => {
       if (error.code === 'no-flow' || error.code === 'canvas-hidden') return null;
       throw error;
     });
+    let open = null;
+    if (!state && options.autoOpen !== false) {
+      // 豆包客户端里没有能稳定点开画布的入口（底部那个「豆包无限画布」点了不出面板），
+      // 能自动做的只有：把窗口提到前台、把右侧工作台撑开，剩下的让用户点一下。
+      try {
+        open = await prepareCanvasEntry({
+          conversationId: String(options.conversationId || ''),
+          title: String(options.title || ''),
+        }, port);
+      } catch (openError) {
+        open = { ok: false, error: String(openError && openError.message || openError) };
+      }
+      for (let attempt = 0; attempt < 20 && !state; attempt += 1) {
+        await sleep(500);
+        state = await readBuiltinState(port).catch((error) => {
+          if (error.code === 'no-flow' || error.code === 'canvas-hidden') return null;
+          throw error;
+        });
+      }
+    }
     if (!state) {
-      const surprise = new Error('豆包里还没打开画布：先手动打开一次画布（底部「…」→「更多技能」→「打开画布」），再点生成。');
-      surprise.code = 'canvas-not-open';
+      const surprise = new Error('豆包客户端已经把工作台打开了，请在它底部点一下「豆包无限画布」把画布开出来（开一次以后就不用再点）。');
+      surprise.code = 'canvas-need-open';
       throw surprise;
     }
-    return { opened: false, open: null, state, model: await readBuiltinModel(port, options.context || {}) };
+    return { opened: Boolean(open && open.ok), open, state, model: await readBuiltinModel(port, options.context || {}) };
   }
   // 「纯 CDP · 不开画布」：只读不召。画布不在就明确报错，绝不替用户去点「打开画布」。
   if (options.autoOpen === false) {
@@ -1271,22 +1294,64 @@ async function createBuiltinGenerationNode(kind = 'video', port = DEFAULT_PORT) 
   const result = await withCdp(async (connection) => {
     const raw = await evaluate(connection, SNAPSHOT_EXPR);
     const state = JSON.parse(raw);
-    if (!state.ok) throw new Error(state.error || '内置画布不可读');
+    if (!state.ok) {
+      // 'no-flow' / 'canvas-hidden' 是内部代号，用户看了不懂，直接说该点哪儿。
+      const why = String(state.error || '');
+      if (why === 'no-flow' || why === 'canvas-hidden') {
+        const notOpen = new Error('豆包客户端里没看到画布：先在里面把画布打开（底部「…」→「更多技能」→「打开画布」），再回来点生成。');
+        notOpen.code = 'canvas-not-open';
+        throw notOpen;
+      }
+      throw new Error(state.error || '内置画布不可读');
+    }
     const before = (state.nodes || []).map((node) => node.id);
+    // 同名按钮在页面上有好几个：收起的面板、别的画布 tab 都会留一份，而且全是 0×0。
+    // 只点「看得见、没变灰」的那个，否则点了个寂寞。
     const expr = `(() => {
-      const btn = [...document.querySelectorAll('button,[role="button"]')]
-        .find((el) => (el.getAttribute('aria-label') || '') === ${JSON.stringify(aria)});
-      if (!btn) return { ok: false, reason: '找不到按钮：' + ${JSON.stringify(aria)} };
+      const all = [...document.querySelectorAll('button,[role="button"]')]
+        .filter((el) => (el.getAttribute('aria-label') || '') === ${JSON.stringify(aria)});
+      if (!all.length) return { ok: false, reason: 'notfound', what: ${JSON.stringify(aria)} };
+      const usable = all.filter((el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 4 && r.height > 4 && !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+      });
+      const seen = all.map((el) => {
+        const r = el.getBoundingClientRect();
+        return { w: Math.round(r.width), h: Math.round(r.height), off: Boolean(el.disabled) };
+      });
+      if (!usable.length) return { ok: false, reason: 'grey', count: all.length, seen };
+      usable.sort((a, b) => {
+        const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
+        return rb.width * rb.height - ra.width * ra.height;
+      });
+      const btn = usable[0];
       const rect = btn.getBoundingClientRect();
       btn.click();
-      return { ok: true, rect: { x: rect.x, y: rect.y, w: rect.width, h: rect.height } };
+      return { ok: true, rect: { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.width), h: Math.round(rect.height) }, count: all.length };
     })()`;
     const clicked = await evaluate(connection, expr);
-    if (!clicked || !clicked.ok) throw new Error((clicked && clicked.reason) || '点击生成按钮失败');
-    await new Promise((resolve) => setTimeout(resolve, 900));
-    const afterRaw = await evaluate(connection, SNAPSHOT_EXPR);
-    const after = JSON.parse(afterRaw);
-    const created = (after.nodes || []).filter((node) => !before.includes(node.id));
+    if (!clicked || !clicked.ok) {
+      if (clicked && clicked.reason === 'grey') {
+        // 按钮灰着=豆包那边这张画布没真正"能用"：没打开、被别的会话占着、或还在加载。
+        const bad = new Error(`豆包画布上的「${aria}」还是灰的：先在豆包客户端把这张画布打开、点一下画布空白处，再回来点生成。`);
+        bad.code = 'canvas-button-grey';
+        bad.detail = clicked.seen;
+        throw bad;
+      }
+      if (clicked && clicked.reason === 'notfound') throw new Error(`豆包画布上没找到「${aria}」按钮：先把画布打开，等它加载出来再点生成。`);
+      throw new Error((clicked && clicked.reason) || '点击生成按钮失败');
+    }
+    // 建节点是发请求后由服务端回推的，900 毫秒经常不够。改成边等边看，见到新节点就走。
+    let after = null;
+    let created = [];
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      await sleep(400);
+      const afterRaw = await evaluate(connection, SNAPSHOT_EXPR);
+      after = JSON.parse(afterRaw);
+      created = (after.nodes || []).filter((node) => !before.includes(node.id));
+      if (created.length) break;
+    }
     return { ok: true, clicked, before, after, created };
   }, port);
   // 新建出来的节点只是选中状态，生成条要双击节点才展开；这里顺手打开，

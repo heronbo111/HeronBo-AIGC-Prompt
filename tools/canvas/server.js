@@ -7,9 +7,14 @@ const os = require('node:os');
 const { spawn } = require('node:child_process');
 
 const { Store, sniffKind, extFor } = require('./lib/store');
+const { deriveVideo } = require('./lib/video_preview');
+const { parseShots, parsePreamble } = require('./lib/storyboard');
+const { makeStoryboardSheet } = require('./lib/storyboard_sheet');
 const { grabLatest } = require('./lib/cdp_grab');
 const { Gateway, detectApiKey, GatewayError } = require('./lib/gateway');
 const { DoubaoWorkGateway } = require('./lib/doubaowork');
+const { CliGateway } = require('./lib/cli_gateway');
+const { resolveCliExe } = require('./lib/cli_bridge');
 const { TaskManager } = require('./lib/tasks');
 const { SkillLibrary } = require('./lib/skills');
 const { DEFAULT_PRICING, estimatePoints } = require('./lib/pricing');
@@ -59,11 +64,28 @@ function makeGateway() {
 }
 
 /**
+ * Agent 对话走哪条路：默认跟生成一样用豆包 CLI（装了就用），
+ * CLI 不在就退回原来的客户端 / 外部网关。生成那条链路仍走 makeGateway，不受影响。
+ * 想强制用客户端，把配置里的 agentEngine 设成 gateway。
+ */
+function makeAgentGateway() {
+  const full = store.getConfig();
+  const engine = String(full.agentEngine || 'cli').trim();
+  if (engine === 'cli' && resolveCliExe()) {
+    return new CliGateway({ rootDir: ROOT, dataDir: store.dataDir });
+  }
+  return makeGateway();
+}
+
+/**
  * 工作模型能不能选：只有外部网关模式才谈得上「选模型」。
  * CDP 桥接是把文字塞进豆包工作客户端，模型由客户端自己决定，传什么都无效——
  * 这里必须如实返回，界面上不能给出一个点了没反应的假下拉。
  */
 async function agentModelCapability(config = store.getConfig()) {
+  if (String(config.agentEngine || 'cli') === 'cli' && resolveCliExe()) {
+    return { models: [], selectable: false, reason: '当前走「豆包 CLI」，模型由命令行自己决定，画布不能选。' };
+  }
   if ((config.doubaoMode || 'doubaowork') === 'doubaowork') {
     return {
       models: [],
@@ -833,6 +855,7 @@ async function handleApi(req, res, url) {
         agentModels: agentProbe.models,
         agentModelSelectable: agentProbe.selectable,
         agentModelReason: agentProbe.reason,
+        onboardSeen: store.getFlag('onboardSeen'),
       },
       paths: { data: store.dataDir, media: store.mediaDir },
       platform: process.platform,
@@ -855,12 +878,14 @@ async function handleApi(req, res, url) {
     if (body.theme === 'dark' || body.theme === 'light') patch.theme = body.theme;
     if (['auto', 'quality', 'speed'].includes(body.performanceMode)) patch.performanceMode = body.performanceMode;
     if (typeof body.agentModel === 'string') patch.agentModel = body.agentModel.trim().slice(0, 80);
+    // 「首次使用向导看过了」：存到用户目录，换地址、换版本都不会再弹（见 store.setFlag）
+    if (typeof body.onboardSeen === 'boolean') await store.setFlag('onboardSeen', body.onboardSeen);
     const config = await store.updateConfig(patch);
-    return json(res, 200, { ok: true, config: { gateway: { baseUrl: config.gateway.baseUrl, apiKeySet: Boolean(config.gateway.apiKey) }, doubaoMode: config.doubaoMode, canvasEntry: config.canvasEntry === 'manual' ? 'manual' : 'cdp', theme: config.theme, agentModel: config.agentModel || '' } });
+    return json(res, 200, { ok: true, onboardSeen: store.getFlag('onboardSeen'), config: { gateway: { baseUrl: config.gateway.baseUrl, apiKeySet: Boolean(config.gateway.apiKey) }, doubaoMode: config.doubaoMode, canvasEntry: config.canvasEntry === 'manual' ? 'manual' : 'cdp', theme: config.theme, agentModel: config.agentModel || '' } });
   }
 
   if (pathname === '/api/gateway/status' && req.method === 'GET') {
-    const gateway = makeGateway();
+    const gateway = makeAgentGateway();
     const health = await gateway.health({ canvasId: String(url.searchParams.get('canvasId') || '') });
     if (health.ok) health.login = await gateway.loginStatus();
     return json(res, 200, { ...health, baseUrl: gateway.baseUrl });
@@ -978,6 +1003,8 @@ async function handleApi(req, res, url) {
     if (req.method === 'GET') {
       const canvas = await store.readCanvas(id);
       if (!canvas) return fail(res, 404, '画布不存在');
+      // 节点里只有素材编号，封面和能播的预览在这补齐，老节点也能直接显示。
+      for (const node of canvas.nodes || []) store.decorateAssets(node.assets);
       return json(res, 200, { canvas });
     }
     if (req.method === 'PUT') {
@@ -1001,10 +1028,44 @@ async function handleApi(req, res, url) {
     const canvasId = String(body.canvasId || '');
     if (!canvasId) return fail(res, 400, '缺少画布');
     try {
-      await makeGateway().resetSession(canvasId);
+      await makeAgentGateway().resetSession(canvasId);
       return json(res, 200, { ok: true });
     } catch (error) {
       return fail(res, 500, error.message);
+    }
+  }
+
+  if (pathname === '/api/storyboard/parse' && req.method === 'POST') {
+    // 只解析文案，不触发任何生成，随便试，不花积分。
+    const body = await readJsonBody(req);
+    const text = body && body.text ? String(body.text) : '';
+    json(res, 200, { preamble: parsePreamble(text), shots: parseShots(text) });
+    return;
+  }
+
+  // 把各镜头已经生成的首帧拼成一张分镜总览图，存成图片素材。
+  if (pathname === '/api/storyboard/sheet' && req.method === 'POST') {
+    const body = await readJsonBody(req);
+    const items = [];
+    for (const it of Array.isArray(body.items) ? body.items : []) {
+      const asset = store.getAsset(it.assetId);
+      if (!asset) continue;
+      items.push({
+        file: store.assetPath(asset),
+        label: it.label, duration: it.duration, narration: it.narration,
+        w: asset.w, h: asset.h,
+      });
+    }
+    if (!items.length) return fail(res, 400, '这些镜头还没有首帧图，先生成图片再拼总览');
+    try {
+      const result = await makeStoryboardSheet(store, items, { title: body.title });
+      const asset = await store.saveMedia(result.buffer, {
+        kind: 'image', mime: 'image/jpeg', derive: false,
+        name: `${body.title || '分镜总览'}.jpg`, w: result.width, h: result.height,
+      });
+      return json(res, 200, { asset });
+    } catch (error) {
+      return fail(res, 500, `拼图失败：${error.message}`);
     }
   }
 
@@ -1015,17 +1076,21 @@ async function handleApi(req, res, url) {
     if (tasks.hasRunningForCanvas(String(body.canvasId || ''))) {
       return fail(res, 409, '这个画布正在生成，先等它结束再用「与 AI 对话」：Agent 会占用豆包会话，中途插话会打断生成。');
     }
-    const gateway = makeGateway();
+    const gateway = makeAgentGateway();
     const health = await gateway.health();
     if (!health.ok) {
-      return fail(res, 502, health.mode === 'doubaowork'
-        ? '豆包工作客户端没启动：点左侧「启动豆包工作」'
-        : '连不上本机豆包网关：' + (health.error || '未知原因'));
+      return fail(res, 502, health.mode === 'cli'
+        ? (health.error || '豆包 CLI 不可用：先确认装好并登录')
+        : health.mode === 'doubaowork'
+          ? '豆包工作客户端没启动：点左侧「启动豆包工作」'
+          : '连不上本机豆包网关：' + (health.error || '未知原因'));
     }
     if (health.login && health.login.known && health.login.loggedIn === false) {
-      return fail(res, 503, health.mode === 'doubaowork'
-        ? '豆包工作还没登录：点「打开豆包工作」后在客户端里扫码'
-        : '豆包还没登录：点「扫码登录豆包」');
+      return fail(res, 503, health.mode === 'cli'
+        ? '豆包 CLI 还没登录：在工作台里扫码登录一次'
+        : health.mode === 'doubaowork'
+          ? '豆包工作还没登录：点「打开豆包工作」后在客户端里扫码'
+          : '豆包还没登录：点「扫码登录豆包」');
     }
     const context = Array.isArray(body.context && body.context.nodes)
       ? body.context.nodes.slice(0, 30).map((node) => ({
@@ -1222,17 +1287,21 @@ async function handleApi(req, res, url) {
     if (tasks.hasRunningForCanvas(String(body.canvasId || ''))) {
       return fail(res, 409, '这个画布正在生成，等它结束再优化提示词（优化会占用豆包会话）。');
     }
-    const gateway = makeGateway();
+    const gateway = makeAgentGateway();
     const health = await gateway.health();
     if (!health.ok) {
-      return fail(res, 502, health.mode === 'doubaowork'
-        ? '豆包工作客户端没启动：点左侧「启动豆包工作」'
-        : '连不上本机豆包网关：' + (health.error || '未知原因'));
+      return fail(res, 502, health.mode === 'cli'
+        ? (health.error || '豆包 CLI 不可用：先确认装好并登录')
+        : health.mode === 'doubaowork'
+          ? '豆包工作客户端没启动：点左侧「启动豆包工作」'
+          : '连不上本机豆包网关：' + (health.error || '未知原因'));
     }
     if (health.login && health.login.known && health.login.loggedIn === false) {
-      return fail(res, 503, health.mode === 'doubaowork'
-        ? '豆包工作还没登录：点「打开豆包工作」后在客户端里扫码'
-        : '豆包还没登录：点「扫码登录豆包」');
+      return fail(res, 503, health.mode === 'cli'
+        ? '豆包 CLI 还没登录：在工作台里扫码登录一次'
+        : health.mode === 'doubaowork'
+          ? '豆包工作还没登录：点「打开豆包工作」后在客户端里扫码'
+          : '豆包还没登录：点「扫码登录豆包」');
     }
     const wantedSkill = skills.get(body.skill);
     const system = [
@@ -1330,16 +1399,23 @@ async function handleApi(req, res, url) {
       });
       return json(res, 200, { task: tasks.publicView(task), engine: 'builtin' });
     }
-    const health = await makeGateway().health();
-    if (!health.ok) {
-      return fail(res, 502, health.mode === 'doubaowork'
-        ? '豆包工作客户端没启动：点左侧「启动豆包工作」'
-        : '连不上本机豆包网关：' + (health.error || '未知原因'));
-    }
-    if (health.login && health.login.known && health.login.loggedIn === false) {
-      return fail(res, 503, health.mode === 'doubaowork'
-        ? '豆包工作还没登录：点「打开豆包工作」后在客户端里扫码'
-        : '豆包还没登录：点「扫码登录豆包」');
+    // 只有走 CDP 桥才需要客户端在线。走命令行时客户端开没开都不影响，
+    // 不能因为客户端没开就把命令行那条路堵死。
+    const askedEngine = String(body.engine || '').trim();
+    const fallbackEngine = String(((store.getConfig() || {}).generator) || 'cli').trim();
+    const viaGateway = (askedEngine || fallbackEngine) === 'gateway' || (askedEngine || fallbackEngine) === 'cdp';
+    if (viaGateway) {
+      const health = await makeGateway().health();
+      if (!health.ok) {
+        return fail(res, 502, health.mode === 'doubaowork'
+          ? '豆包工作客户端没启动：点左侧「启动豆包工作」'
+          : '连不上本机豆包网关：' + (health.error || '未知原因'));
+      }
+      if (health.login && health.login.known && health.login.loggedIn === false) {
+        return fail(res, 503, health.mode === 'doubaowork'
+          ? '豆包工作还没登录：点「打开豆包工作」后在客户端里扫码'
+          : '豆包还没登录：点「扫码登录豆包」');
+      }
     }
     const params = body.params && typeof body.params === 'object' ? body.params : {};
     // 主体：把主体库里的参考图合并进参考素材，并把名字写进提示词。
@@ -1464,6 +1540,21 @@ async function handleApi(req, res, url) {
 
   if (pathname === '/api/stats' && req.method === 'GET') {
     return json(res, 200, { media: await store.mediaStats(), tasks: tasks.list().length });
+  }
+
+  // 给已经入库的视频补封面和可播预览（早期存进来的没有这一套）。
+  if (pathname === '/api/media/derive' && req.method === 'POST') {
+    const list = Object.values(store.media.assets).filter((a) => a && a.kind === 'video');
+    const results = [];
+    for (const asset of list) {
+      try {
+        await deriveVideo(store, asset);
+        results.push({ id: asset.id.slice(0, 8), cover: !!asset.coverId, preview: !!asset.previewId, w: asset.w, h: asset.h });
+      } catch (error) {
+        results.push({ id: asset.id.slice(0, 8), error: error.message });
+      }
+    }
+    return json(res, 200, { ok: true, count: results.length, results });
   }
 
   if (pathname === '/api/media/clean' && req.method === 'POST') {

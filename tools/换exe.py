@@ -116,6 +116,10 @@ def swap_dir(new_dir, dist_dir, force=False):
         shutil.copy2(new_exe, cur_exe)
         new_int = os.path.join(new_dir, INTERNAL)
         if os.path.isdir(new_int):
+            # 前端整份都是构建产物：先清掉旧的再摊新的。不清的话，每次构建换的 hash 文件名
+            # 会一层层留在 _internal\workbench\assets 里（实测堆过 9 份），既白占体积，
+            # 也让人分不清程序到底加载哪一份（2026-11-26 排查配置页时踩到）。
+            shutil.rmtree(os.path.join(cur_int, "workbench"), ignore_errors=True)
             shutil.copytree(new_int, cur_int, dirs_exist_ok=True)
         for n in os.listdir(new_dir):        # 产物目录里除 exe/_internal 之外的东西（如 _version.json）
             if n in ("score-tool.exe", INTERNAL):

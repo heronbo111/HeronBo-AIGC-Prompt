@@ -1608,6 +1608,46 @@ async function launchApp() {
   return { ok: false, why: '起了但调试端口没通（客户端可能屏蔽了该开关）' };
 }
 
+/** 屏幕工作区：CDP 自己没有屏幕信息，借页面里的 screen 对象问一次。 */
+async function screenWorkArea(page) {
+  const c = page ? await attachTarget(page).catch(() => null) : null;
+  let scr = null;
+  if (c) {
+    const r = await c.send('Runtime.evaluate', {
+      expression: 'JSON.stringify({l:screen.availLeft||0,t:screen.availTop||0,w:screen.availWidth,h:screen.availHeight})',
+      returnByValue: true,
+    }).catch(() => null);
+    try { scr = JSON.parse((r && r.result && r.result.value) || ''); } catch {}
+    c.close();
+  }
+  return scr && scr.w ? scr : { l: 0, t: 0, w: 1280, h: 720 };
+}
+
+/** 窗口真跑出可见区（或小到看不见）才挪回屏幕中间；位置尺寸正常的一概不动。
+ *  2026-11-30 用户报「豆包浏览器又被扔到屏幕最左侧」：旧代码在唤出时写死
+ *  left:80/top:80、宽高 1120×780，用户自己摆好（哪怕最大化）的窗口一唤就被拽成
+ *  左上角小窗。现在只在屏外才动，落点按屏幕工作区居中，正常窗口只置前。 */
+async function placeIfOffscreen(b, windowId, bounds, page) {
+  const cur = bounds || {};
+  if (cur.windowState === 'minimized') return false;
+  const L = Number(cur.left), T = Number(cur.top);
+  const W = Number(cur.width), H = Number(cur.height);
+  const off = !Number.isFinite(L) || !Number.isFinite(T) || !Number.isFinite(W) || !Number.isFinite(H)
+    || L < -200 || T < -200 || L > 4000 || T > 3000 || W < 400 || H < 300;
+  if (!off) return false;
+  const scr = await screenWorkArea(page);
+  const bw = Math.min(Math.max(W || 1120, 700), Math.max(700, scr.w - 80));
+  const bh = Math.min(Math.max(H || 780, 460), Math.max(460, scr.h - 80));
+  await b.send('Browser.setWindowBounds', { windowId,
+    bounds: { windowState: 'normal',
+              left: scr.l + Math.max(0, Math.floor((scr.w - bw) / 2)),
+              top:  scr.t + Math.max(0, Math.floor((scr.h - bh) / 2)),
+              width: bw, height: bh } }).catch(() => {});
+  const msg = '豆包窗口跑出屏幕了（' + L + ',' + T + '），已挪回屏幕中间';
+  if (typeof step === 'function') { step(msg); } else { console.log(msg); }
+  return true;
+}
+
 /** 把"我们刚拉起"的客户端窗口移出视野并**保持 normal**（绝不动用户已在看的窗口）：
  *  命令行已给离屏坐标，这里再用 CDP 强制移到 -32000 屏外兜底。
  *  2026-11-09 修：以前这里把窗口设成 `minimized`——`doubao_tray.py` 与 `createIsolatedChat`
@@ -1634,17 +1674,8 @@ async function hideLaunchedWindow() {
         // 2026-11-15 加：窗口位置是客户端自己记住的——前几次实验把它挪到屏外之后，
         // 之后每次启动都回到屏外（HOME 实测 rect=(-970,0)-(30,720)，只剩 30px 挂边）。
         // 用户表现就是「托盘里点豆包没反应、以为被工作台屏蔽了」。明显在屏外就挪回来。
-        const cur = w.bounds || {};
-        const left = Number(cur.left), top = Number(cur.top);
-        const off = (Number.isFinite(left) && (left < -200 || left > 4000))
-                 || (Number.isFinite(top) && (top < -200 || top > 3000));
-        if (off) {
-          await b.send('Browser.setWindowBounds', { windowId: w.windowId,
-            bounds: { left: 120, top: 80,
-                      width: Math.min(Number(cur.width) || 1000, 1400),
-                      height: Math.min(Number(cur.height) || 700, 900) } }).catch(() => {});
-          step('窗口跑到屏幕外了（' + left + ',' + top + '），已挪回可见区域');
-        }
+        // 2026-11-30：落点统一交给 placeIfOffscreen（居中摆放），不再写死 120,80。
+        await placeIfOffscreen(b, w.windowId, w.bounds, page);
       }
     }
   } finally { b.close(); }
@@ -2198,12 +2229,12 @@ async function actShow() {
     for (const p of pages) {
       const tid = p.targetId || p.id;
       const w = await b.send('Browser.getWindowForTarget', { targetId: tid }).catch(() => null);
-      // 2026-11-16：用户自己最小化的窗口不恢复、也不改尺寸位置（normal 会取消最小化）
-      if (w && w.windowId !== undefined && !(w.bounds && w.bounds.windowState === 'minimized')) {
-        await b.send('Browser.setWindowBounds', {
-          windowId: w.windowId,
-          bounds: { windowState: 'normal', left: 80, top: 80, width: 1120, height: 780 },
-        }).catch(() => {});
+      // 2026-11-16：用户自己最小化的窗口不恢复、也不改尺寸位置（normal 会取消最小化）。
+      // 2026-11-30 用户报「一唤就被扔到屏幕最左侧」：旧代码这里无条件写死
+      // left:80/top:80、1120×780，把用户摆好的窗口（含最大化）硬拽成左上角小窗。
+      // 现在位置尺寸正常就只置前，只有真跑出可见区才挪（落点居中，见 placeIfOffscreen）。
+      if (w && w.windowId !== undefined) {
+        await placeIfOffscreen(b, w.windowId, w.bounds, p);
       }
       const c = await attachTarget(p).catch(() => null);
       if (c) {

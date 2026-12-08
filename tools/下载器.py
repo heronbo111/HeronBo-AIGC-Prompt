@@ -193,6 +193,11 @@ def _once(url, dst, sha256="", progress=None, log=print, timeout=120, chunk=CHUN
                             % (got * 100.0 / total, _mb(got), _mb(total), _mb(got - have) / el))
                     else:
                         log("    已下 %.1f MB  %.1f MB/s" % (_mb(got), _mb(got - have) / el))
+                # 2026-11-27 用户报「下载很长时间不动」：慢源上不干耗。大包下了 20 秒还不到
+                # 0.2MB/s 就主动断开、换下一个源（已下的字节留着，下个源接着续传）。
+                if (total and total > 5 * 1048576 and time.time() - t0 > 20
+                        and _mb(got - have) / max(0.1, time.time() - t0) < 0.2):
+                    raise OSError("这个源太慢，换下一个（已下 %.1f MB 留着）" % _mb(got))
     ok, why = _verify(dst, sha256, total)
     if not ok:
         _rm(dst)
@@ -226,7 +231,7 @@ def _verify(path, sha256, total):
     return True, ""
 
 
-def probe(urls, timeout=8, nbytes=262144, min_bytes=65536, log=_noop):
+def probe(urls, timeout=5, nbytes=262144, min_bytes=65536, log=_noop):
     """给几个地址打个小样（读头 256KB 就断开），按**能拿到且快**排序返回。
 
     为什么要有它（2026-09-22 实测）：源的速度每台机器、每个时段都不一样——

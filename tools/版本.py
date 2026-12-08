@@ -269,45 +269,17 @@ def compare(cur, rem, with_hash=True):
     return {"need": False, "why": "已是最新（%s）" % cv}
 
 
-def _notes_from_changelog(tools_dir=None):
-    """从 CHANGELOG 顶部取几条一句话更新条目（新增：/修复：/优化：）。
+DEFAULT_NOTES = "修复了若干问题，改善了使用体验。"
 
-    只留"做了什么"，不写为什么、不写现象细节——界面上就那么点地方。
+
+def _default_notes(tools_dir=None):
+    """更新公告只给一句话（2026-11-27 用户："太冗杂、暴露信息太多，极致精简"）。
+
+    以前从 CHANGELOG 顶部抠标题+头几条整段塞进弹窗，用户看到一屏技术细节
+    （按钮被裁、解压没进度、安装程序关不掉…）——这些留在 CHANGELOG 里给开发看，
+    界面上只要一句概括。想写具体的，发版时用 --notes 传一句短的（≤40 字）。
     """
-    root = skill_root(tools_dir)
-    if not root:
-        return ""
-    p = os.path.join(root, "CHANGELOG.md")
-    try:
-        with open(p, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-    except OSError:
-        return ""
-    out, started, cat = [], False, ""
-    for ln in lines:
-        s = ln.strip()
-        if not started:
-            if s.startswith("## "):
-                started = True
-            continue
-        if s.startswith("## "):
-            break
-        if s.startswith("### "):
-            cat = s[4:].strip()
-            continue
-        if s.startswith("- "):
-            # 2026-11-20 实踩：原来每条只留 40 字、整段再砍到 220 字，弹窗里一句话被拦腰切断
-            # （“以前这一步只回一句‘没在跑’，不会真” 后面就没了）。现在整条保留，
-            # 弹窗那个盒子本来就能滚动，不该为了省地方把句子写残。
-            item = s[2:].strip()
-            out.append(("%s：%s" % (cat, item)) if cat else item)
-            if len(out) >= 8:
-                break
-    txt = " ｜ ".join(out)
-    # 更新说明是要显示在界面上的，去掉 markdown 记号（**粗体**、`代码`、[文字](链接)）
-    txt = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", txt)
-    txt = txt.replace("**", "").replace("`", "")
-    return txt
+    return DEFAULT_NOTES
 
 def write_local(tools_dir=None, version="", notes="", log=_say, pkg=None):
     """生成 tools\\_version.json（打包前调；spec 的 datas 会把它打进 exe）。
@@ -335,7 +307,7 @@ def write_local(tools_dir=None, version="", notes="", log=_say, pkg=None):
          "minLauncher": old.get("minLauncher") or ver,
          "exe": ent,
          "repo": {"branch": "main", "commit": git_commit(tools_dir)},
-         "notes": notes or _notes_from_changelog(tools_dir) or old.get("notes") or ""}
+         "notes": notes or _default_notes(tools_dir) or old.get("notes") or ""}
     if pkg:
         d["pkg"] = dict(pkg)
     p = os.path.join(tools_dir or HERE, "_version.json")

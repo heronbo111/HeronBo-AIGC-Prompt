@@ -42,18 +42,53 @@ _LOGIN = {}
 # HB_CLI_RUNAS=system，即可把所有 CLI 调用交给 SYSTEM 计划任务执行。
 _CHANNEL_CFG = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                             "cli_channel.json")
+_AUTO_SYSTEM = {}          # 自动判定的结果缓存（一个进程只探一次）
 
 
 def _system_mode():
+    """所有 CLI 调用走不走 SYSTEM 隔离通道。
+
+    优先级：环境变量 > cli_channel.json > 默认本地。
+    默认本地（2026-11-27 改回来）：隔离通道在旧机器上成立（普通账号读不到安全存储，
+    SYSTEM 能读）；但这台新机器实测反过来——SYSTEM 跑 login 报 auth_unavailable，
+    本地直跑反而正常出码。所以隔离只能是**显式选项**（cli_channel.json 写
+    {"run_as":"system"} 或 HB_CLI_RUNAS=system），不能默认开，否则把能用的机器搞坏。
+    """
     env = (os.environ.get("HB_CLI_RUNAS") or "").strip().lower()
     if env in ("system", "1", "true", "on"):
         return True
+    if env in ("local", "0", "false", "off", "no"):
+        return False
     try:
         with open(_CHANNEL_CFG, "r", encoding="utf-8") as f:
             cfg = json.load(f)
-        return str(cfg.get("run_as") or "").strip().lower() == "system"
+        v = str(cfg.get("run_as") or "").strip().lower()
+        if v in ("system", "1", "true", "on"):
+            return True
+        if v == "auto":
+            return _auto_system()
     except Exception:                                            # noqa: BLE001
-        return False
+        pass
+    return False
+
+
+def _auto_system():
+    if "ok" in _AUTO_SYSTEM:
+        return _AUTO_SYSTEM["ok"]
+    b = _broker()
+    ok = False
+    if b:
+        try:
+            ok = bool(b.available()[0])
+        except Exception:                                        # noqa: BLE001
+            ok = False
+    _AUTO_SYSTEM["ok"] = ok
+    return ok
+
+
+def channel_mode():
+    """给界面报一句：现在 CLI 调用走哪条通道。system=隔离通道，local=本机直接跑。"""
+    return "system" if _system_mode() else "local"
 
 
 def _broker():
@@ -307,15 +342,16 @@ def _run(args, timeout=60, cwd=None, env_extra=None, session_key=""):
         return {"rc": 127, "out": "", "err": why, "session": ""}
     if _system_mode():
         b = _broker()
-        if not b:
-            return {"rc": 127, "out": "", "err": "SYSTEM 通道模块缺失", "session": ""}
-        ok, bwhy = b.available()
-        if not ok:
-            return {"rc": 127, "out": "", "err": bwhy, "session": ""}
-        r = b.run(node, path, [str(a) for a in args], timeout=timeout, cwd=cwd)
-        text = _clean(r.get("out") or "")
-        err = _clean(r.get("err") or "")
-        return {"rc": r.get("rc"), "out": text, "err": err, "session": _sess_of(text)}
+        if b:
+            ok, bwhy = b.available()
+            if ok:
+                r = b.run(node, path, [str(a) for a in args], timeout=timeout, cwd=cwd)
+                text = _clean(r.get("out") or "")
+                err = _clean(r.get("err") or "")
+                return {"rc": r.get("rc"), "out": text, "err": err, "session": _sess_of(text)}
+        # 隔离通道条件不满足（没管理员/UAC 拦着/模块没带上）→ 退回本地跑，
+        # 别因为通道用不了就把整个功能掐死。
+        _AUTO_SYSTEM["ok"] = False
     env = _cli_env(path)
     if env_extra:
         env.update(env_extra)
@@ -401,12 +437,131 @@ def auth_status(force=False, quick=False):
     return res
 
 
+# ── 只认绑了企业的豆包账号（2026-11-20 加，2026-11-27 精简版合并回来）──────────
+# 用户要求：登录得用绑定了企业的豆包账号，个人号挡在门外。
+# 判定信号来自 CLI 自己吐的模型池：个人版模型的 id 都带 `person-` 前缀
+# （实测个人号拿到 person-deepseek-v4-1-flash、person-qwen4-max 这一串），
+# 企业账号拿到的是企业侧那套模型，不带这个前缀。
+# 读不出模型列表时一律放行（unknown）——宁可放过，也别把能用的账号挡在外面。
+# 万一判定误伤，写 tools\cli_channel.json 的 {"allow_personal": true}
+# 或设环境变量 HB_CLI_ALLOW_PERSONAL=1 就能临时放行。
+_SCOPE = {"at": 0.0, "v": None}
+
+
+def _allow_personal():
+    if str(os.environ.get("HB_CLI_ALLOW_PERSONAL") or "").strip().lower() in (
+            "1", "true", "on", "yes"):
+        return True
+    try:
+        with open(_CHANNEL_CFG, "r", encoding="utf-8") as f:
+            return bool(json.load(f).get("allow_personal"))
+    except Exception:                                            # noqa: BLE001
+        return False
+
+
+def account_scope(force=False):
+    """当前登录的号是个人版还是企业版；判定不出来就返回 unknown。"""
+    with _LOCK:
+        v = _SCOPE["v"]
+        if not force and v and time.time() - _SCOPE["at"] < 60:
+            return v
+    r = _run(["model", "list", "--json"], timeout=25)
+    ids = []
+    for raw in _clean(r["out"] + r["err"]).splitlines():
+        s = raw.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            o = json.loads(s)
+        except Exception:                                        # noqa: BLE001
+            continue
+        res = o.get("result") if isinstance(o, dict) else None
+        if isinstance(res, dict) and isinstance(res.get("models"), list):
+            ids = [str(m.get("id") or "") for m in res["models"] if isinstance(m, dict)]
+            break
+    if ids:
+        person = [i for i in ids if i.lower().startswith("person-")]
+        res = {"kind": "personal" if person else "enterprise",
+               "sample": person[:3],
+               "why": "这个号是个人版豆包（模型池带 person- 前缀）" if person else ""}
+    else:
+        tail = _clean(r["out"] + r["err"]).strip().splitlines()
+        res = {"kind": "unknown", "sample": [],
+               "why": tail[-1].strip() if tail else "没读到模型列表"}
+    with _LOCK:
+        _SCOPE["at"] = time.time()
+        _SCOPE["v"] = res
+    return res
+
+
+def _drop_personal(scope=None):
+    """个人号不留：直接退出，别让它继续挂在这台机上。"""
+    sc = scope or account_scope(force=True)
+    r = _run(["logout"], timeout=25)
+    with _LOCK:
+        _CACHE["auth"] = {"ok": False, "why": "已退出个人版账号",
+                          "rc": r["rc"], "detail": (r["out"] + r["err"])[-400:]}
+        _CACHE["auth_at"] = time.time()
+        _SCOPE["at"] = time.time()
+        _SCOPE["v"] = {"kind": "unknown", "sample": [], "why": "刚退出个人版账号"}
+    return sc
+
+
 def available(force=False):
     path, node, why = resolve(force=force)
     if not path:
         return False, why
     a = auth_status(force=force, quick=True)
-    return bool(a.get("ok")), ("" if a.get("ok") else str(a.get("why") or ""))
+    if not a.get("ok"):
+        return False, str(a.get("why") or "")
+    if not _allow_personal():
+        # 这里**不跟 force**：available 的 force 是"刷新登录态"，不是"刷新账号类型"。
+        # 每次强制跑 `doubao model list` 要 25 秒，飞到自检页上就是转半天；
+        # 账号类型走 60 秒缓存，换号时 login_status 那边会用 force 判一次并清缓存。
+        sc = account_scope()
+        if sc.get("kind") == "personal":
+            return False, ("当前登录的是个人版豆包账号（没绑企业）。"
+                           "点「重新出二维码」，用绑定了企业的豆包账号扫码")
+    return True, ""
+
+
+_ACC = {"at": 0.0, "v": None}
+
+
+def account_brief(force=False):
+    """界面用：现在登的是哪个号、绑的是企业还是个人。
+
+    2026-11-30 用户要求：扫码登进去以后界面上得看见"登的是谁"，只说一句
+    "已登录"不算交代。这里只读本地那份账号文件（%LOCALAPPDATA%\\doubao_cli\\
+    doubao-cli-pc-login\\account），不跑命令行，秒回；企业/个人这种要问 CLI 的
+    信息走 60 秒缓存，没缓存就先给 unknown、后台去探，不卡界面。
+    """
+    with _LOCK:
+        v, at, sc = _ACC["v"], _ACC["at"], _SCOPE["v"]
+    if not force and v and time.time() - at < 60:
+        if v.get("ok") and sc and sc.get("kind") and v.get("kind") != sc.get("kind"):
+            v = dict(v, kind=sc["kind"])
+            with _LOCK:
+                _ACC["v"] = v
+        return v
+    uid = ""
+    p = os.path.join(_local_cli_root(), "doubao-cli-pc-login", "account")
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            uid = str((json.load(f) or {}).get("user_id") or "")
+    except (OSError, ValueError):
+        uid = ""
+    if not uid:
+        r = {"ok": False, "why": "还没登录"}
+    else:
+        kind = (sc or {}).get("kind") or "unknown"
+        if not sc or force:
+            threading.Thread(target=account_scope, kwargs={"force": True},
+                             daemon=True).start()
+        r = {"ok": True, "user_id": uid, "tail": uid[-4:], "kind": kind}
+    with _LOCK:
+        _ACC["v"], _ACC["at"] = r, time.time()
+    return r
 
 
 def version():
@@ -440,10 +595,14 @@ def _login_payload(entry, state=""):
             "pid": entry.get("proc").pid if entry.get("proc") else 0}
 
 
-def _login_reader(proc, entry):
+def _login_reader(proc, entry, lid=""):
+    """读 CLI 输出。lid 是这条会话的编号：_LOGIN 是全局单例，
+    换码时会被 clear+update 复用，旧线程如果不认编号，就会把上一张码的输出写进新会话。"""
     lines = []
     try:
         for raw in iter(proc.stdout.readline, ""):
+            if lid and _LOGIN.get("id") != lid:
+                break
             line = _clean(raw).strip()
             if not line:
                 continue
@@ -457,11 +616,16 @@ def _login_reader(proc, entry):
                     try:
                         shutil.copy2(src, qr_copy)
                         with _LOGIN_LOCK:
+                            if lid and _LOGIN.get("id") != lid:
+                                return
                             entry["qr"] = qr_copy
                             entry["qrData"] = _qr_data(qr_copy)
+                            entry["qrAt"] = time.time()
                             entry["message"] = "二维码已生成，请用豆包 App 扫码"
                     except OSError:
                         with _LOGIN_LOCK:
+                            if lid and _LOGIN.get("id") != lid:
+                                return
                             entry["message"] = "二维码读取失败，请点重新生成"
     except Exception as e:                                      # noqa: BLE001
         lines.append("读取二维码输出失败：%s" % str(e)[:120])
@@ -471,6 +635,8 @@ def _login_reader(proc, entry):
         except Exception:                                       # noqa: BLE001
             rc = -1
         with _LOGIN_LOCK:
+            if lid and _LOGIN.get("id") != lid:
+                return
             entry["rc"] = rc
             entry["ended"] = True
             entry["out"] = "\n".join(lines)[-1600:]
@@ -592,22 +758,65 @@ def _login_start_system(path, node):
                 "qr": "", "message": "二维码还在生成，请稍后刷新"}
 
 
-def login_start():
-    """生成登录二维码；已登录则直接返回 done。"""
+def _drop_session_if_logged_in():
+    """已登录时先退出，再出码。
+
+    2026-11-20 用户报「已经登录个人账号，再想登企业账号，点出二维码点不动」。
+    实测原因：CLI 的 `doubao login` 在**已有会话**时只打印一句「登录成功，账号已通过验证」
+    就退出，压根不生成二维码；工作台把这个输出当成"登录失败"返回，界面上就成了点了没反应。
+    所以「出二维码」这个动作在已登录态下，实际语义就是「换账号」：先 logout 再 login。
+    （2026-11-27：精简时这段被删了，换企业号正好用得上，合并回来。）
+    """
+    with _LOCK:
+        fresh = _CACHE.get("auth") if (time.time() - (_CACHE.get("auth_at") or 0) < 30) else None
+    if fresh is None:
+        fresh = auth_status(quick=True)
+    if not fresh.get("ok"):
+        return False
+    r = _run(["logout"], timeout=25)
+    with _LOCK:
+        _CACHE["auth"] = {"ok": False, "why": "已退出登录（为了换账号重新扫码）",
+                          "rc": r["rc"], "detail": (r["out"] + r["err"])[-400:]}
+        _CACHE["auth_at"] = time.time()
+    return True
+
+
+def login_start(force=False):
+    """生成登录二维码；已登录则直接返回 done。
+
+    force=True 表示用户明确点了「重新出二维码」：不复用旧进程，直接换一张新码。
+    """
     path, node, why = resolve()
     if not path:
         return {"ok": False, "error": why}
     if _system_mode():
         return _login_start_system(path, node)
+    # 已登录还直接 login 的话，CLI 只会说一句"登录成功"就跑，界面上像点了没反应；
+    # 出码这个动作的语义是"换账号"，所以先退掉旧会话（个人号换企业号也靠这一步）。
+    _drop_session_if_logged_in()
 
     with _LOGIN_LOCK:
         cur = _LOGIN.get("proc")
+        if force and cur is not None:
+            # 用户主动点「重新出码」：旧进程不管死活都收掉，换一张新的。
+            # 收掉后要停一下：CLI 有自己的共享服务，杀完立刻重起会回 service_unavailable。
+            _login_clean(_LOGIN)
+            _LOGIN.clear()
+            cur = None
+            time.sleep(1.5)
         reuse = cur is not None and cur.poll() is None
         if reuse:
-            # 已有登录进程：二维码已拿到就直接复用，没拿到就等它输出
-            if _LOGIN.get("qr"):
+            # 已有登录进程：二维码还新鲜就直接复用；
+            # 过期的码扫了也白扫，还会把「二维码已过期」当成错误甩给用户，直接杀掉重出一张。
+            qr_age = time.time() - float(_LOGIN.get("qrAt") or 0)
+            if _LOGIN.get("qr") and qr_age < 90:
                 return _login_payload(_LOGIN)
-            p = cur
+            if _LOGIN.get("qr"):
+                _login_clean(_LOGIN)
+                _LOGIN.clear()
+                reuse = False
+            else:
+                p = cur
         else:
             if _LOGIN:
                 _login_clean(_LOGIN)
@@ -624,11 +833,13 @@ def login_start():
             except Exception as e:                              # noqa: BLE001
                 return {"ok": False, "error": "启动登录失败：%s" % str(e)[:160]}
             entry = {"id": lid, "proc": p, "qrFile": qr_copy, "qr": "",
-                     "qrData": "", "state": "pending", "message": "正在生成二维码…",
+                     "qrData": "", "qrAt": 0, "state": "pending",
+                     "message": "正在生成二维码…",
                      "ended": False, "rc": None, "out": "", "reader": None}
             _LOGIN.clear()
             _LOGIN.update(entry)
-            reader = threading.Thread(target=_login_reader, args=(p, _LOGIN), daemon=True)
+            reader = threading.Thread(target=_login_reader,
+                                      args=(p, _LOGIN, entry["id"]), daemon=True)
             _LOGIN["reader"] = reader
             reader.start()
 
@@ -683,6 +894,22 @@ def login_status(login_id=""):
         # 扫码后 CLI 进程会退出；只在退出时验证一次登录态，避免每次轮询都跑 auth。
         a = auth_status(force=True, quick=False)
         if a.get("ok"):
+            # 扫完码先看是不是企业号；个人号当场退出，别留在机器上。
+            # 注意：这条判定走本地 CLI（`doubao model list`）。SYSTEM 通道（cli_channel.json
+            # 里 run_as SYSTEM）跑在另一个会话里，本地读不到它的模型池，判定会是 unknown 放行；
+            # 目前没有机器真用 SYSTEM 通道登录，所以不在这里硬接，免得半吊子。
+            sc = account_scope(force=True)
+            if sc.get("kind") == "personal" and not _allow_personal():
+                _drop_personal(sc)
+                with _LOGIN_LOCK:
+                    _login_clean(_LOGIN)
+                    _LOGIN.clear()
+                return {"ok": False, "state": "error",
+                        "error": "这个号是个人版豆包，没绑企业，已经自动退出。"
+                                 "请用绑定了企业的豆包账号重新扫一次码"}
+            # 刚换了号，账号卡要立刻显示新名字，别等 60 秒缓存过期。
+            with _LOCK:
+                _ACC["v"], _ACC["at"] = None, 0.0
             with _LOGIN_LOCK:
                 _login_clean(_LOGIN)
                 _LOGIN.clear()

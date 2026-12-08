@@ -20,6 +20,7 @@ r"""更新助手：等工作台退出 → 换上新的工作台 → 再把它启
 import argparse
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -173,6 +174,30 @@ def _alert(msg):
         pass
 
 
+def _sync_outer(d):
+    """在线更新只换 _internal\\，外面那两份（workbench\\ 前端、_version.json）也得跟上。
+
+    2026-11-27 用户报「在线更新后版本号变了、界面一点没变」：exe 自己读 _internal 里的前端
+    没问题，但 skill\\tools 下还有一份 workbench\\ 和 _version.json（给外部脚本/AI 运行时用），
+    更新包不带它们，就出现两份新旧并存——查版本、看界面对不上。摊完顺手同步一次。
+    """
+    root = os.path.dirname(d)          # d 是 dist\，外面那份在 skill\tools\
+    src_int = os.path.join(d, INTERNAL)
+    try:
+        v = os.path.join(src_int, "_version.json")
+        if os.path.isfile(v):
+            shutil.copy2(v, os.path.join(root, "_version.json"))
+        src_web = os.path.join(src_int, "workbench")
+        dst_web = os.path.join(root, "workbench")
+        if os.path.isdir(src_web):
+            if os.path.isdir(dst_web):
+                shutil.rmtree(dst_web, ignore_errors=True)
+            shutil.copytree(src_web, dst_web)
+        log(d, "外部那份也同步了（workbench + _version.json）")
+    except OSError as e:
+        log(d, "外部那份没同步成（不影响运行）：%s" % e)
+
+
 def tidy_old(d, keep=KEEP_DEFAULT):
     """只留最近 N 份旧备份。两种形态都清：老的单文件 exe、新的 _old\\<时间戳>\\ 目录。"""
     try:
@@ -288,6 +313,7 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
         return False, "摊入失败（%s）" % _human_err(e)
     _clean_side()
     log(d, "pkg applied: src=%s backup=%s" % (os.path.basename(src_dir), os.path.basename(bak)))
+    _sync_outer(d)
     tidy_old(d, keep)
     return True, ""
 
@@ -514,6 +540,27 @@ def main(argv=None):
                             and os.path.isfile(os.path.join(root, x, "score-tool.exe")):
                         root = os.path.join(root, x)
                         break
+            # 2026-11-27：更新包自带的 _version.json 写不了自己的 sha（生成 zip 时包还没出来），
+            # 摊进去之后本地 pkg 指纹就成了空——下次同版本重发「检查更新」永远回「已是最新」，
+            # 用户在线点了更新也看不到变化。摊包前把这份 zip 的真指纹补进包里。
+            try:
+                h = hashlib.sha256()
+                with open(srcp, "rb") as f:
+                    for chunk in iter(lambda: f.read(1 << 20), b""):
+                        h.update(chunk)
+                pk = {"name": os.path.basename(srcp), "size": os.path.getsize(srcp),
+                      "sha256": h.hexdigest()}
+                for vp in (os.path.join(root, INTERNAL, "_version.json"),
+                           os.path.join(root, "_version.json")):
+                    if os.path.isfile(vp):
+                        with open(vp, encoding="utf-8-sig") as f:
+                            vd = json.load(f)
+                        vd["pkg"] = dict(pk)
+                        with open(vp, "w", encoding="utf-8") as f:
+                            json.dump(vd, f, ensure_ascii=False, indent=2)
+                log(d, "更新包指纹补上：%s" % pk["sha256"][:12])
+            except Exception as e:                              # noqa: BLE001
+                log(d, "补更新包指纹没成功（不影响安装）：%s" % e)
             ok, why = False, ""
             # 2026-11-16：杀软的实时扫描是**瞬时**的，换位时被占一下很常见。
             # 失败已经完整回滚（旧件在原位），所以隔一下重来一次是安全的。

@@ -295,8 +295,20 @@ def _restore_visible(activate=False):
                 user32.ShowWindow(h, SW_SHOWNOACTIVATE)   # 显示但不激活
                 r = wintypes.RECT()
                 if user32.GetWindowRect(h, ctypes.byref(r)) and r.left <= -3000:
-                    user32.SetWindowPos(h, 0, 80, 80, 0, 0,
-                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                    # 2026-11-30 用户报「又被扔到屏幕最左侧」：原来固定挪到 (80,80)，
+                    # 宽屏上看着就是贴左的一大块。现在按屏幕工作区摆到中间，
+                    # 尺寸沿用当前窗口（太小就兜个下限）。
+                    wa = wintypes.RECT()
+                    try:
+                        user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(wa), 0)   # SPI_GETWORKAREA
+                    except Exception:                       # noqa: BLE001
+                        wa.left, wa.top, wa.right, wa.bottom = 0, 0, 1920, 1080
+                    bw = max(700, min(int(r.right - r.left), int(wa.right - wa.left) - 80))
+                    bh = max(460, min(int(r.bottom - r.top), int(wa.bottom - wa.top) - 80))
+                    bx = int(wa.left + max(0, ((wa.right - wa.left) - bw) // 2))
+                    by = int(wa.top + max(0, ((wa.bottom - wa.top) - bh) // 2))
+                    user32.SetWindowPos(h, 0, bx, by, bw, bh,
+                                        SWP_NOZORDER | SWP_NOACTIVATE)
                 if activate:
                     HWND_TOP = 0
                     user32.SetWindowPos(h, HWND_TOP, 0, 0, 0, 0,
