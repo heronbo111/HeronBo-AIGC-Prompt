@@ -32,6 +32,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import subprocess
 import sys
 import time
@@ -97,6 +98,35 @@ def find_update_pkg(version, explicit=""):
     cand = os.path.join(os.path.dirname(os.path.dirname(HERE)), "_安装包",
                         "HeronBo-Workbench-Update-v%s.zip" % version)
     return cand if os.path.isfile(cand) else ""
+
+
+def changelog_notes(version):
+    """这一版的更新条目，从 CHANGELOG 对应小节里取。
+
+    2026-12-08 实踩：main 里 prepare_local(wire, "", pkg) 一直传空 notes，
+    版本.py 就兜底成「修复了若干问题，改善了使用体验。」——Release 正文和客户端
+    「检查更新」弹窗都只剩这句套话，用户根本不知道这版改了什么。
+    这里每条只取**加粗标题**（没加粗就取第一个句号前的部分），一句一条；
+    大段原因和实现细节留在 CHANGELOG，不塞给使用者。"""
+    path = os.path.join(os.path.dirname(HERE), "CHANGELOG.md")
+    try:
+        txt = open(path, encoding="utf-8").read()
+    except OSError:
+        return ""
+    m = re.search(r"^##\s+v?%s\b(.*?)(?=^##\s+|\Z)" % re.escape(version), txt, re.S | re.M)
+    if not m:
+        return ""
+    items = []
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not line.startswith("- "):
+            continue
+        body = line[2:].strip()
+        bold = re.match(r"\*\*(.+?)\*\*", body)
+        title = (bold.group(1) if bold else re.split(r"[。；]", body)[0]).strip()
+        if title:
+            items.append(title)
+    return " ｜ ".join(items)
 
 
 def make_body(version, notes, has_setup, setup_name, has_update=True):
@@ -450,7 +480,7 @@ def main():
     # 所以这一版把 version.json 记成 0.74（老客户端认 74 > 72），
     # 新客户端在 版本.py 里把它还原成 0.7.4 再比、再显示。tag 与文件名仍是 0.7.4。
     wire = a.wire_version.strip() or version
-    meta, vj = prepare_local(wire, "", pkg)
+    meta, vj = prepare_local(wire, changelog_notes(version), pkg)
     body = make_body(version, meta.get("notes") or "", bool(setup),
                      gh_asset_name(os.path.basename(setup)) if setup else "", bool(up_pkg))
 
