@@ -1,6 +1,6 @@
 {
   "name": "doubao-canvas",
-  "version": "0.3.3",
+  "version": "0.3.7",
   "private": true,
   "description": "HeronBo · 豆包画布：本地绿色无限画布，只连本机 doubao2api / 豆包工作版",
   "author": "HeronBo",
@@ -10,9 +10,13 @@
     "dev": "node --watch server.js",
     "electron": "electron .",
     "electron:dev": "electron .",
+    "cli": "node canvas-cli.js",
     "selftest": "node test/selftest.js",
     "dist:win": "electron-builder --win",
     "dist:dir": "electron-builder --win --dir"
+  },
+  "bin": {
+    "canvas-cli": "./canvas-cli.js"
   },
   "engines": {
     "node": ">=20"
@@ -37,6 +41,8 @@
       "vendor/**/*",
       "prompts/**/*",
       "server.js",
+      "canvas-cli.js",
+      "canvas-cli.cmd",
       "package.json",
       "README.md"
     ],

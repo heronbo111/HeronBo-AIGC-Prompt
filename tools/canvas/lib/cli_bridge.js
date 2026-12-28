@@ -8,12 +8,19 @@
  * 所以生成链路默认走这里，CDP 留作兜底（客户端在、要真 2K、要本地参考图直读时用）。
  */
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const CLI_CANDIDATES = [
   process.env.HERONBO_DOUBAO_CLI,
-  'C:\\Users\\pc\\AppData\\Local\\doubao_cli\\app\\current\\doubao.exe',
+  // 安装包自带运行件（优先用配套的这份）：_internal 画布往上 6 级到安装根，散装画布往上 4 级，开发目录往上 2 级
+  path.join(__dirname, '..', '..', '..', '..', '..', '..', 'runtime', 'doubao_cli', 'app', 'current', 'doubao.exe'),
+  path.join(__dirname, '..', '..', '..', '..', 'runtime', 'doubao_cli', 'app', 'current', 'doubao.exe'),
+  path.join(__dirname, '..', '..', 'runtime', 'doubao_cli', 'app', 'current', 'doubao.exe'),
+  process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'doubao_cli', 'app', 'current', 'doubao.exe'),
+  process.env.USERPROFILE && path.join(process.env.USERPROFILE, 'AppData', 'Local', 'doubao_cli', 'app', 'current', 'doubao.exe'),
+  (() => { try { return path.join(os.userInfo().homedir, 'AppData', 'Local', 'doubao_cli', 'app', 'current', 'doubao.exe'); } catch { return ''; } })(),
 ].filter(Boolean);
 
 function resolveCliExe() {
@@ -60,7 +67,11 @@ function buildPrompt(task, refFiles) {
     lines.push(`数量：${Number(task.count) || 1} 张`);
   }
 
-  if (task.quality) lines.push(`清晰度：${task.quality}`);
+  if (task.quality) {
+    lines.push(isVideo
+      ? `清晰度：${task.quality}（硬性要求：1080P 指 1920×1080，不要拿 1280×720 充数；如果当前模型或档位只能出 720P，必须在交付时明说，不要含糊带过）`
+      : `清晰度：${task.quality}`);
+  }
   if (task.model) lines.push(`模型：${task.model}`);
 
   if (refFiles.length) {
@@ -75,6 +86,10 @@ function buildPrompt(task, refFiles) {
   lines.push('交付方式：生成完成后，把每个结果的完整链接单独占一行输出，格式严格为');
   lines.push('RESULT_URL: https://...');
   lines.push('不要用 Markdown 链接，不要加序号，不要额外文字。');
+  if (isVideo) {
+    lines.push('链接之外再补一行实际参数，格式为');
+    lines.push('ACTUAL: 宽x高, 时长秒数（按生成结果的真实参数填，不要照抄我的要求）');
+  }
 
   return lines.join('\n');
 }
@@ -113,7 +128,7 @@ function pickUrls(urls) {
  * 把一个会话的历史导出来，取最后一条回复的正文。
  * CLI 的回答不走 stdout（2026-11-23 实测），只能这样捞。
  */
-function exportSession(exe, sid, timeoutMs = 90000) {
+function exportSession(exe, sid, timeoutMs = 90000, tailCount = 2) {
   return new Promise((resolve) => {
     let out = '';
     let done = false;
@@ -144,8 +159,9 @@ function exportSession(exe, sid, timeoutMs = 90000) {
       const body = (a >= 0 && b > a) ? out.slice(a, b + 1) : out;
       try {
         const rows = JSON.parse(body);
-        // 取最后两条：新建会话就一条；老会话有两条也够把成品直链带出来（最后一条常常只剩短链）
-        const tail = Array.isArray(rows) && rows.length ? rows.slice(-2) : [];
+        // 取最后几条：新建会话就一条；老会话取两条也够把成品直链带出来（最后一条常常只剩短链）。
+        const count = Math.max(1, Number(tailCount) || 2);
+        const tail = Array.isArray(rows) && rows.length ? rows.slice(-count) : [];
         const text = tail.map((r) => String((r && (r.response || r.query)) || '')).filter(Boolean).join('\n\n');
         finish({ ok: Boolean(text.trim()), text });
       } catch {
@@ -237,10 +253,29 @@ function scanNewFiles(dir, sinceTs) {
   return found;
 }
 
+/** 拼命令行参数；单独拿出来方便自测，顺序按豆包 CLI 的规矩：-C 在前，-p 紧跟提示词。 */
+function cliArgs({ workDir, prompt, model = '', effort = '', resumeSessionId = '' }) {
+  const args = ['-C', workDir];
+  if (resumeSessionId) args.push('--resume', String(resumeSessionId));
+  args.push('-p', prompt);
+  if (model) args.push('--model', model);
+  if (effort) args.push('--effort', effort);
+  args.push(
+    '--permission-mode', 'always_allow',
+    // 逐行 JSON：能看到它开没开、在调什么工具、什么时候出结果，进度条靠这个走。
+    '--output-format', 'stream-json',
+  );
+  return args;
+}
+
 function runCli({
   prompt,
   workDir,
   timeoutMs = 480000,
+  model = '',
+  effort = '',
+  resumeSessionId = '',
+  latestOnly = false,
   onLog = () => {},
   onEvent = () => {},
   onStage = () => {},
@@ -253,7 +288,7 @@ function runCli({
 
   return new Promise((resolve) => {
     let stderr = '';
-    let conversationId = '';
+    let conversationId = resumeSessionId ? String(resumeSessionId) : '';
     let replyText = '';
     const startedAt = Date.now();
     let collecting = false;
@@ -279,7 +314,7 @@ function runCli({
       if (conversationId) {
         // 它提交完就退，回答是异步落库的：刚退那会儿经常还导不到，等几秒再试
         for (let i = 0; i < 6; i++) {
-          const ex = await exportSession(exe, conversationId);
+          const ex = await exportSession(exe, conversationId, 90000, latestOnly ? 1 : 2);
           if (ex.ok && (ex.text || '').trim()) { text = ex.text; exportError = ''; break; }
           exportError = ex.ok ? '会话里还没内容' : (ex.error || '导出会话失败');
           await new Promise((r) => setTimeout(r, 1500));
@@ -298,6 +333,7 @@ function runCli({
         urls,
         files,
         text,
+        sessionId: conversationId,
         code: null,
         stdout: '',
         stderr: stderr.slice(-4000),
@@ -308,13 +344,7 @@ function runCli({
     timer = setTimeout(() => { collect('timeout'); }, timeoutMs);
 
     try {
-      child = spawn(exe, [
-        '-C', workDir,                       // 必须排在最前
-        '-p', prompt,
-        '--permission-mode', 'always_allow',
-        // 逐行 JSON：能看到它开没开、在调什么工具、什么时候出结果，进度条靠这个走。
-        '--output-format', 'stream-json',
-      ], {
+      child = spawn(exe, cliArgs({ workDir, prompt, model, effort, resumeSessionId }), {
         cwd: workDir,
         windowsHide: true,
         env: { ...env, NO_COLOR: '1' },
@@ -420,6 +450,7 @@ module.exports = {
   pickUrls,
   exportSession,
   exportRows,
+  cliArgs,
   runCli,
   downloadUrl,
   RATIO_TEXT,

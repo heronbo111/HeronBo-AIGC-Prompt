@@ -419,16 +419,66 @@ def _doubaowork_exe_from_registry():
     return ""
 
 
+def _doubaowork_exe_from_process():
+    """从正在运行的 DoubaoWork.exe 进程直接读真实可执行路径（纯系统接口、无子进程黑窗）。
+
+    豆包工作装在 `doubaowork-bundle` 这类非标准目录名时，按目录名猜路径会漏；
+    进程正在跑时路径就是铁证。优先返回路径里带 app/DoubaoWork.exe 的主程序。
+    """
+    if os.name != "nt":
+        return ""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.windll.kernel32
+    psapi = ctypes.windll.psapi
+    count = 4096
+    arr = (wintypes.DWORD * count)()
+    needed = wintypes.DWORD(0)
+    if not psapi.EnumProcesses(ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(needed)):
+        return ""
+    n = min(count, needed.value // ctypes.sizeof(wintypes.DWORD))
+    hits = []
+    for pid in arr[:n]:
+        if not pid:
+            continue
+        h = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = wintypes.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                p = buf.value
+                if p.lower().endswith("doubaowork.exe") and os.path.isfile(p):
+                    hits.append(p)
+        finally:
+            kernel32.CloseHandle(h)
+    if not hits:
+        return ""
+    for p in hits:
+        if p.lower().endswith("\\app\\doubaowork.exe"):
+            return p
+    return sorted(hits, key=len)[0]
+
+
 def doubaowork_exe():
-    """找豆包工作客户端（DoubaoWork.exe）。装的位置很自由（本机在 E:\\DoubaoWork\\app\\）。"""
+    """找豆包工作客户端（DoubaoWork.exe）：先认配置/注册表/运行中进程，再按常见与自定义目录搜。"""
     cfg = _local_cfg().get("doubaowork")
     if cfg and os.path.isfile(cfg):
         return cfg
     reg = _doubaowork_exe_from_registry()
     if reg:
         return reg
+    try:
+        running = _doubaowork_exe_from_process()
+        if running:
+            return running
+    except Exception:
+        pass
     pats = [r"E:\DoubaoWork\app\DoubaoWork.exe", r"F:\DoubaoWork\app\DoubaoWork.exe",
             r"D:\DoubaoWork\app\DoubaoWork.exe", r"C:\DoubaoWork\app\DoubaoWork.exe",
+            r"D:\doubaowork-bundle\app\DoubaoWork.exe", r"E:\doubaowork-bundle\app\DoubaoWork.exe",
+            r"C:\doubaowork-bundle\app\DoubaoWork.exe",
             os.path.join(os.environ.get("ProgramFiles", ""), "DoubaoWork", "app", "DoubaoWork.exe"),
             os.path.join(os.environ.get("ProgramFiles(x86)", ""), "DoubaoWork", "app", "DoubaoWork.exe"),
             os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "DoubaoWork", "app", "DoubaoWork.exe"),
@@ -438,11 +488,12 @@ def doubaowork_exe():
     for r in _app_roots():
         pats.append(os.path.join(r, "DoubaoWork", "app", "DoubaoWork.exe"))
         pats.append(os.path.join(r, "DoubaoWork", "DoubaoWork.exe"))
-    # **换台机器也认**：各盘 + 常见安装父目录下逐层通配（含"多套一层目录"的形状）
+        pats.append(os.path.join(r, "*doubaowork*", "app", "DoubaoWork.exe"))
     pats += _glob_in_roots(("DoubaoWork", "app", "DoubaoWork.exe"))
     for r in _app_roots():
         pats.append(os.path.join(r, "*", "DoubaoWork", "app", "DoubaoWork.exe"))
     return _glob_first(pats)
+
 
 
 def _doubaowork_running():
@@ -686,6 +737,142 @@ def set_agent(key):
     return True, (ADAPTERS[key]["label"] if key else "自动挑选")
 
 
+# ── 豆包 CLI 的语言模型 ──────────────────────────────────────────────────────
+# 以前叫豆包 CLI 只拼 `-p 提示词`，没带 --model，等于永远跑它自己默认那个模型。
+# 选中的模型和推理强度记在 agent_bridge.local.json 里（doubao_model / doubao_effort），
+# 真跑时拼到命令行上；能选哪些模型读命令行自己的 `model list --json`，缓存十分钟。
+_DOUBAO_MODELS = {"at": 0.0, "items": [], "error": ""}
+_DOUBAO_MODELS_LOCK = threading.Lock()
+_DOUBAO_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def doubao_model_choice():
+    """当前配置里选的豆包语言模型；没选返回空串，走命令行默认。"""
+    cfg = _local_cfg()
+    return {"model": str(cfg.get("doubao_model") or "").strip(),
+            "effort": str(cfg.get("doubao_effort") or "").strip().lower()}
+
+
+def set_doubao_model(model="", effort=""):
+    """保存豆包语言模型；模型传空串＝恢复命令行默认。"""
+    model = str(model or "").strip()[:80]
+    effort = str(effort or "").strip().lower()
+    if effort and effort not in _DOUBAO_EFFORTS:
+        return False, "推理强度只能是：" + " / ".join(_DOUBAO_EFFORTS)
+    cfg = _local_cfg()
+    if model:
+        cfg["doubao_model"] = model
+    else:
+        cfg.pop("doubao_model", None)
+    if effort:
+        cfg["doubao_effort"] = effort
+    else:
+        cfg.pop("doubao_effort", None)
+    try:
+        with open(cfg_path(), "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        return False, "写不进 %s：%s" % (cfg_path(), e)
+    return True, ""
+
+
+def _doubao_models_raw():
+    """跑一次豆包命令行的 `model list --json`，返回 (模型列表, 错误说明)。"""
+    js = doubao_cli_js()
+    if not js:
+        return [], "没找到豆包 CLI"
+    runner, _renv = lib_runner(js)
+    if not runner:
+        return [], "豆包 CLI 找到了，但本机没有能跑它的 node"
+    env = child_env()
+    cmd = [runner, js, "model", "list", "--json"]
+    env.update(runtime_env_for(cmd))
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                             errors="replace", env=env, **no_window_kwargs())
+        try:
+            out, err = p.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            try:
+                p.kill()
+            except OSError:
+                pass
+            return [], "读模型清单超时了"
+    except OSError as e:
+        return [], "豆包 CLI 启动失败：%s" % e
+    text = out or ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        res = obj.get("result") if isinstance(obj, dict) else None
+        models = res.get("models") if isinstance(res, dict) else None
+        if isinstance(models, list):
+            items = []
+            for m in models:
+                if not isinstance(m, dict):
+                    continue
+                mid = str(m.get("id") or "").strip()
+                name = str(m.get("name") or mid).strip()
+                if mid and name:
+                    items.append({"id": mid, "name": name,
+                                  "efforts": [str(x) for x in (m.get("efforts") or []) if x],
+                                  "defaultEffort": str(m.get("default_effort") or ""),
+                                  "isDefault": bool(m.get("is_default"))})
+            if items:
+                return items, ""
+    tail = (err or text or "").strip().splitlines()
+    return [], (tail[-1].strip() if tail else "命令行没返回模型清单")
+
+
+def doubao_models(force=False):
+    """豆包语言模型清单（缓存十分钟）；命令行走不通时退回上次缓存的。"""
+    now = time.time()
+    with _DOUBAO_MODELS_LOCK:
+        if not force and _DOUBAO_MODELS["items"] and now - _DOUBAO_MODELS["at"] < 600:
+            return list(_DOUBAO_MODELS["items"])
+    items, error = _doubao_models_raw()
+    with _DOUBAO_MODELS_LOCK:
+        if items:
+            _DOUBAO_MODELS.update({"at": time.time(), "items": items, "error": ""})
+        else:
+            _DOUBAO_MODELS["error"] = error
+        return list(_DOUBAO_MODELS["items"])
+
+
+def doubao_model_state(force=False):
+    """给界面看的豆包语言模型状态：可选清单、当前用哪个、可选的推理强度。"""
+    items = doubao_models(force=force)
+    with _DOUBAO_MODELS_LOCK:
+        error = _DOUBAO_MODELS["error"]
+    choice = doubao_model_choice()
+    hit = None
+    low = choice["model"].lower()
+    for m in items:
+        if low and low in (m["name"].lower(), m["id"].lower()):
+            hit = m
+            break
+    default = next((m for m in items if m.get("isDefault")), None)
+    current = hit or default
+    return {
+        "available": bool(items),
+        "error": error if not items else "",
+        "cliFound": bool(doubao_cli_js()),
+        "models": [m["name"] for m in items],
+        "model": current["name"] if current else choice["model"],
+        "savedModel": choice["model"],
+        "defaultModel": default["name"] if default else "",
+        "efforts": list(current["efforts"]) if current else [],
+        "defaultEffort": current.get("defaultEffort", "") if current else "",
+        "effort": choice["effort"],
+    }
+
+
 def free_port():
     """要一个当前空闲的端口（给 CLI 的控制通道用）。"""
     s = socket.socket()
@@ -809,17 +996,42 @@ def host_agents():
     return out
 
 
+def _codex_desktop_bins():
+    """Codex 桌面版（OpenAI.Codex）自带的原生 codex.exe，按更新时间从新到旧排。"""
+    import glob as _glob
+    lad = os.environ.get("LOCALAPPDATA") or ""
+    roots = [os.path.join(lad, "OpenAI", "Codex", "bin")] if lad else []
+    roots.append(os.path.join(os.path.expanduser("~"), "AppData", "Local", "OpenAI", "Codex", "bin"))
+    found = {}
+    for r in roots:
+        for fp in _glob.glob(os.path.join(r, "*", "codex.exe")):
+            if os.path.isfile(fp):
+                try:
+                    found[os.path.normcase(fp)] = (os.path.getmtime(fp), fp)
+                except OSError:
+                    found[os.path.normcase(fp)] = (0, fp)
+    return [fp for _mt, fp in sorted(found.values(), key=lambda x: x[0], reverse=True)]
+
+
 def codex_exe():
-    """找 Codex CLI（PATH → 常见 npm 全局目录 → 配置）。"""
+    """找 Codex：手动指定 → 桌面版自带原生程序 → PATH / npm 全局目录（自动跳过没 node 跑不了的 .cmd 残留）。"""
     cfg = _local_cfg().get("codex")
     if cfg and os.path.isfile(cfg):
         return cfg
-    hit = shutil.which("codex.cmd") or shutil.which("codex")
-    if hit:
-        return hit
-    pats = [os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd"),
-            os.path.join(os.path.expanduser("~"), "AppData", "Roaming", "npm", "codex.cmd")]
-    return _glob_first(pats)
+    cands = _codex_desktop_bins()
+    w = shutil.which("codex.exe") or shutil.which("codex.cmd") or shutil.which("codex")
+    if w:
+        cands.append(w)
+    cands += [os.path.join(os.environ.get("APPDATA", ""), "npm", "codex.cmd"),
+              os.path.join(os.path.expanduser("~"), "AppData", "Roaming", "npm", "codex.cmd")]
+    node = node_exe()
+    for c in cands:
+        if not (c and os.path.isfile(c)):
+            continue
+        if c.lower().endswith((".cmd", ".bat")) and not node:
+            continue
+        return c
+    return ""
 
 
 def claude_exe():
@@ -1012,12 +1224,13 @@ def _probe_dsh():
 def _probe_codex():
     exe = codex_exe()
     if not exe:
-        return False, "没找到 codex（需要先装 Codex CLI）"
-    # npm 装的是 .cmd/.bat 壳，没 node 跑不起来——别只看文件在就报"可用"
-    # （2026-09-22：用户反馈"只装了 WorkBuddy 却显示别的通道都接入了"，残留 shim 是主因之一）
+        return False, "没找到 Codex（装了 Codex 桌面版会自动识别）"
     if exe.lower().endswith((".cmd", ".bat")) and not node_exe():
-        return False, "找到 %s，但它是 npm 脚本、本机没有 node 跑不了（装 Node.js 或改用 native 安装）" % exe
-    return True, exe
+        return False, "找到的 codex 脚本需要 Node.js 才能运行，但本机没装 Node.js"
+    norm = exe.replace("/", "\\").lower()
+    if "\\openai\\codex\\bin\\" in norm:
+        return True, "Codex 桌面版已安装，可以直接出稿"
+    return True, "Codex 命令行已安装，可以直接出稿"
 
 
 def _probe_workbuddy():
@@ -1094,7 +1307,7 @@ CHANNEL_GUIDE = {
         "zcode": {
             "get": "装 ZCode 桌面端——安装目录自带 CLI",
             "wire": "自动认；首次用前确认 ~/.zcode/cli/config.json 已配好 provider"},
-        "codex": {"get": "npm i -g @openai/codex（需要 Node.js）",
+        "codex": {"get": "装 Codex 桌面版，或 npm i -g @openai/codex",
                   "wire": "装完点「连通测试」；工作台自动认"},
         "claude": {"get": "npm i -g @anthropic-ai/claude-code（需要 Node.js）",
                    "wire": "装完点「连通测试」；工作台自动认"},
@@ -1812,6 +2025,11 @@ def build_cmd_for(key, prompt, session_id=None, cwd=None, permission_mode=None,
         if cwd:
             cmd += ["-C", cwd]
         cmd += ["-p", prompt]
+        choice = doubao_model_choice()
+        if choice["model"]:
+            cmd += ["--model", choice["model"]]
+        if choice["effort"]:
+            cmd += ["--effort", choice["effort"]]
         return cmd, "text"
     if key == "doubaowork":
         # 豆包工作没有 CLI：走 CDP 桥（起客户端 → 灌 prompt → 从会话轨迹读答复）。

@@ -8,6 +8,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { runCli, resolveCliExe } = require('./cli_bridge');
+const { resolveCliModel } = require('./cli_models');
 
 /** 读 CLI 自己存的登录账号，跟工作台 wb_cli.py 读的是同一份，不用跑命令，秒回。 */
 function cliAccount() {
@@ -24,12 +25,14 @@ function cliAccount() {
 }
 
 class CliGateway {
-  constructor({ rootDir, dataDir } = {}) {
+  constructor({ rootDir, dataDir, model = '' } = {}) {
     this.kind = 'cli';
     this.rootDir = rootDir || '';
     this.dataDir = dataDir || '';
+    this.model = String(model || '').trim();   // 设置里选的语言模型（名字或 ID），空着就用命令行默认
     this.baseUrl = '豆包 CLI';
     this.lastUsage = null;   // CLI 不回传 token 用量，账本只记次数和字符数
+    this.lastSessionId = ''; // 这次聊到的 CLI 会话号，下次接着聊用
   }
 
   available() {
@@ -67,7 +70,7 @@ class CliGateway {
    * 把 system+user 拼成一段交给 CLI。CLI 是 agent，会自己动手，
    * 所以开头结尾都要摁住它：只写字，别生成图、别建文件。
    */
-  async chat({ messages = [], timeoutMs = 240000 } = {}) {
+  async chat({ messages = [], timeoutMs = 240000, sessionId = '', model = '', json = true } = {}) {
     if (!this.available()) throw new Error('没找到豆包命令行：先装一下豆包 CLI 并登录');
     const login = cliAccount();
     if (login.known && !login.loggedIn) throw new Error('豆包命令行还没登录：在工作台里扫码登录一次');
@@ -78,11 +81,30 @@ class CliGateway {
     const prompt = [
       '这是一个纯文字任务。不要生成图片或视频，不要创建、修改任何文件，也不要调用任何工具，直接把答案写在回复里。',
       body,
-      '最后再说一次：只输出要求里的那个 JSON 对象本身，不要 Markdown 代码块、不要解释、不要生成任何文件。',
+      json
+        ? '最后再说一次：只输出要求里的那个 JSON 对象本身，不要 Markdown 代码块、不要解释、不要生成任何文件。'
+        : '最后再说一次：直接写出回答正文本身，不要包成 JSON 对象、不要加 Markdown 代码块、不要生成任何文件。',
     ].join('\n\n');
 
+    // 设置里选了模型就翻成命令行认的 ID 传下去；没选就让它用默认。
+    let modelId = '';
+    const wantedModel = String(model || this.model || '').trim();
+    if (wantedModel && wantedModel !== '豆包 CLI 默认') {
+      const hit = await resolveCliModel(wantedModel);
+      if (!hit) throw new Error('选的模型「' + wantedModel + '」豆包这边认不出来，换一个模型试试');
+      modelId = hit.id;
+    }
+
     const workDir = path.join(this.dataDir || this.rootDir || '.', 'tmp', 'agent-' + Date.now());
-    const result = await runCli({ prompt, workDir, timeoutMs });
+    const runOnce = (resumeId) => runCli({
+      prompt, workDir, timeoutMs, model: modelId,
+      resumeSessionId: resumeId || '',
+      latestOnly: true,
+    });
+    let result = await runOnce(sessionId);
+    // 旧会话可能已经被清掉或过期：续不上就开新会话重试一次，不让整个对话卡死。
+    if (!String(result.text || '').trim() && sessionId) result = await runOnce('');
+    this.lastSessionId = String(result.sessionId || sessionId || '');
     const text = String(result.text || '').trim();
     if (text) return text;
 

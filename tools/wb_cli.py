@@ -993,40 +993,96 @@ def _skill_source(key):
 
 
 def _app_skill_root():
-    """从 wb_cli.py 往上找技能根（源目录 / 安装版 / exe 内 _internal 都适用）。"""
+    """程序自带的技能根目录（含 SKILL.md 的目录）：安装版在 skill/，开发仓在同级 HeronBo-AIGC-Prompt/。"""
+    env = os.environ.get("HERONBO_SKILL_ROOT", "").strip()
+    if env and os.path.isfile(os.path.join(env, "SKILL.md")):
+        return env
     here = os.path.dirname(os.path.abspath(__file__))
+    d = here
     for _ in range(8):
-        if (os.path.isfile(os.path.join(here, "SKILL.md"))
-                or os.path.isdir(os.path.join(here, "skills", "seedance-25"))):
-            return here
-        parent = os.path.dirname(here)
-        if parent == here:
+        if os.path.isfile(os.path.join(d, "SKILL.md")):
+            return d
+        nd = os.path.dirname(d)
+        if nd == d:
             break
-        here = parent
+        d = nd
+    bases = [here, os.path.dirname(here)]
+    extra = []
+    for b in bases:
+        for name in ("HeronBo-AIGC-Prompt", "skill"):
+            extra.append(os.path.join(b, name))
+    for parent in bases:
+        try:
+            for sub in sorted(os.listdir(parent)):
+                extra.append(os.path.join(parent, sub))
+        except OSError:
+            pass
+    for p in extra:
+        if (os.path.isfile(os.path.join(p, "SKILL.md"))
+                and os.path.isdir(os.path.join(p, "references"))):
+            return p
     return ""
 
 
+# 首次配置「四大方向提示词」：只检查这四个方向的写法与模板规则是否齐全可用；
+# SD 2.5 规则随技能包默认内置，不再单列检测。
+_DIRECTION_ITEMS = (
+    ("dir_sell", "口播带货", r"^##\s*1[.、]\s*口播带货"),
+    ("dir_clone", "视频复刻", r"^##\s*2[.、]\s*视频复刻"),
+    ("dir_story", "剧情叙事", r"^##\s*3[.、]\s*剧情叙事"),
+    ("dir_img", "图生视频", r"^##\s*4[.、]\s*图生视频"),
+)
+
+
 def skill_status():
-    """只读检查：以 CLI 主技能根（~\\Doubao\\skills）为准，避免只装在 .agents 时误报可用。"""
-    roots = _skill_roots()
+    """检查四大方向提示词是否可用（只读文件，不复制、不改用户环境）。"""
+    base = _app_skill_root()
+    skill_md = os.path.join(base, "SKILL.md") if base else ""
+    ref_dir = os.path.join(base, "references") if base else ""
+    dir_path = os.path.join(ref_dir, "directions.md")
+    tpl_path = os.path.join(ref_dir, "prompt-templates.md")
+    rules_path = os.path.join(ref_dir, "rules.md")
+
+    dir_text = ""
+    if os.path.isfile(dir_path):
+        try:
+            with open(dir_path, encoding="utf-8") as f:
+                dir_text = f.read()
+        except OSError:
+            dir_text = ""
+
+    common_err = ""
+    if not skill_md or not os.path.isfile(skill_md):
+        common_err = "没找到技能说明文件 SKILL.md"
+    elif not dir_text:
+        common_err = "缺方向写法文件 directions.md"
+    elif not os.path.isfile(tpl_path) or os.path.getsize(tpl_path) < 2000:
+        common_err = "缺提示词模板文件 prompt-templates.md"
+    elif not os.path.isfile(rules_path) or os.path.getsize(rules_path) < 2000:
+        common_err = "缺规则文件 rules.md"
+
     items = []
-    for key, spec in _SKILLS.items():
-        hit = _skill_hit(key, roots[:1])
+    for key, label, pat in _DIRECTION_ITEMS:
+        ok = False
+        detail = common_err
+        if not detail:
+            m = re.search(pat + r"(?P<body>.*?)(?=^##\s|\Z)", dir_text, re.S | re.M)
+            if m and len(m.group("body").strip()) >= 200:
+                ok = True
+                detail = "写法模板与规则齐全"
+            else:
+                detail = "directions.md 里缺少「%s」方向的完整写法" % label
         items.append({
-            "key": key,
-            "label": spec["label"],
-            "required": bool(spec.get("required")),
-            "ok": bool(hit),
-            "path": hit,
-            "bundled": bool(_skill_source(key)),
+            "key": key, "label": label, "ok": ok, "required": True,
+            "bundled": True, "detail": detail, "path": skill_md,
         })
-    req = [x for x in items if x["required"]]
+    all_ok = bool(items) and all(x["ok"] for x in items)
     return {
-        "ok": all(x["ok"] for x in req),
-        "complete": all(x["ok"] for x in items),
-        "items": items,
-        "roots": roots,
+        "ok": all_ok, "complete": all_ok, "items": items,
+        "root": base, "skillMd": skill_md, "seedance25Bundled": True,
     }
+
+
 
 
 def _rm_force(p):

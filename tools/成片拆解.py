@@ -80,33 +80,62 @@ def probe(path):
             "size_mb": round(float(d.get("format", {}).get("size") or 0) / 1048576.0, 2)}
 
 
+def _ascii_work_dir(tmp):
+    """挑一个可写的纯英文目录放临时文件：OpenCV 在 Windows 读不了含中文的路径。"""
+    import tempfile
+    base_tmp = tmp if (tmp and os.path.isdir(tmp)) else tempfile.gettempdir()
+    drive = os.path.splitdrive(os.path.abspath(base_tmp))[0] or "D:"
+    pd = os.environ.get("ProgramData") or r"C:\ProgramData"
+    cands = [base_tmp, os.path.join(drive + os.sep, "HeronBoCache"), tempfile.gettempdir()]
+    if pd:
+        cands.append(os.path.join(pd, "HeronBo", "cache"))
+    for d in cands:
+        if not d or not str(d).isascii():
+            continue
+        try:
+            os.makedirs(d, exist_ok=True)
+            probe = os.path.join(d, ".hb_wtest_%d.tmp" % os.getpid())
+            with open(probe, "wb") as f:
+                f.write(b"1")
+            os.remove(probe)
+            return d
+        except OSError:
+            continue
+    return base_tmp
+
+
 def open_capture(path, tmp):
-    """openCV 在少数环境下读不了非 ASCII 路径：直接打开失败时拷到临时目录再试。"""
+    """openCV 在少数环境下读不了非 ASCII 路径：直接打开失败时拷到纯英文临时目录再试。"""
     import cv2
     cap = cv2.VideoCapture(path)
     if cap.isOpened():
         return cap, path
-    dst = os.path.join(tmp, "teardown_src.mp4")
-    shutil.copyfile(path, dst)
-    cap = cv2.VideoCapture(dst)
-    return cap, dst
+    cap.release()
+    dst = os.path.join(_ascii_work_dir(tmp), "teardown_src_%d.mp4" % os.getpid())
+    try:
+        shutil.copyfile(path, dst)
+        cap2 = cv2.VideoCapture(dst)
+        return cap2, dst
+    except Exception as e:
+        print("[提示] 复制源片到临时目录失败（%s）" % e)
+        return cap, path
 
 
 def face_detector(tmp, w, h):
-    """opencv 的 ONNX 读取不支持非 ASCII 路径（本仓库路径含中文），先拷到临时目录再加载。"""
+    """opencv 的 ONNX 读取不支持非 ASCII 路径（本仓库路径含中文），先拷到纯英文临时目录再加载；失败则跳过人脸列。"""
     if not os.path.isfile(YUNET):
         return None
-    dst = os.path.join(tmp, "yunet_tool.onnx")
+    import cv2
+    dst = os.path.join(_ascii_work_dir(tmp), "yunet_tool.onnx")
     try:
         if not os.path.isfile(dst) or os.path.getsize(dst) != os.path.getsize(YUNET):
             shutil.copyfile(YUNET, dst)
+        det = cv2.FaceDetectorYN.create(dst, "", (w, h), 0.5, 0.3, 5000)
+        det.setInputSize((w, h))
+        return det
     except Exception as e:
-        print("[提示] 模型拷到临时目录失败（%s），跳过人脸列" % e)
+        print("[提示] 人脸模型加载失败（%s），跳过人脸列，其余照出" % str(e).splitlines()[0][:120])
         return None
-    import cv2
-    det = cv2.FaceDetectorYN.create(dst, "", (w, h), 0.5, 0.3, 5000)
-    det.setInputSize((w, h))
-    return det
 
 
 def scan_video(path, tmp, sample_fps, det, fps):
@@ -132,7 +161,10 @@ def scan_video(path, tmp, sample_fps, det, fps):
             rec = {"t": round(idx / fps, 3), "bright": float(gray.mean()),
                    "sig": cv2.resize(gray, (SIG_W, SIG_H)).astype(np.int16), "hist": hist}
             if det is not None:
-                _, faces = det.detect(frame)
+                try:
+                    _, faces = det.detect(frame)
+                except Exception:
+                    faces = []
                 fh, fw = frame.shape[:2]
                 rec["faces"] = [
                     {"x": round((float(f[0]) + float(f[2]) / 2) / fw, 4),

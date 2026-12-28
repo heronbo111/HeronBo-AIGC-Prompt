@@ -26,37 +26,51 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def find_skill_root():
-    """技能仓库根目录（**exe 打包后也要找对**，否则会把配置写到临时目录）。
+def find_skill_root() -> str:
+    """找到含 SKILL.md 的技能根目录（references/ 的上一层）。
 
-    顺序：显式指定 → 从本文件往上找含 SKILL.md 的目录 → 从 exe 所在位置往上找
-    → 老行为（本文件的上一级）。
-
-    为什么非这样不可（2026-09-15 实测）：PyInstaller 打包后 `__file__` 落在
-    `%TEMP%\\_MEIxxxx`，于是 `HERE/..` 就是 %TEMP% —— 当时的表现是 exe 把
-    `paths.local.md` 写进了 `%TEMP%\\references\\`，Windows 一清临时目录，
-    "项目库"就丢了。改成往上找 SKILL.md，exe 放在仓库的 tools\\dist\\ 里
-    也能正确定位到仓库根。
+    依次看：环境变量 HERONBO_SKILL_ROOT、本文件与 exe 向上 6 层的祖先目录、
+    附近同级目录下的技能仓库（开发仓里技能目录与程序目录并列，如 HeronBo-AIGC-Prompt）。
     """
-    env = os.environ.get("HERONBO_SKILL_ROOT")
-    if env and os.path.isfile(os.path.join(env, "SKILL.md")):
-        return os.path.normpath(env)
-    starts = [HERE]
-    if getattr(sys, "frozen", False):
-        try:
-            starts.append(os.path.dirname(os.path.abspath(sys.executable)))
-        except (OSError, ValueError):
-            pass
-    for st in starts:
-        d = st
+    here = HERE
+    exe_dir = (os.path.dirname(os.path.abspath(sys.executable))
+               if getattr(sys, "frozen", False) else here)
+
+    ancestors = []
+    env = os.environ.get("HERONBO_SKILL_ROOT", "").strip()
+    if env:
+        ancestors.append(env)
+    for start in (here, exe_dir):
+        d = start
         for _ in range(6):
-            if os.path.isfile(os.path.join(d, "SKILL.md")):
-                return d
+            ancestors.append(d)
             nd = os.path.dirname(d)
             if nd == d:
                 break
             d = nd
-    return os.path.normpath(os.path.join(HERE, ".."))
+    for p in ancestors:
+        if os.path.isfile(os.path.join(p, "SKILL.md")):
+            return p
+
+    # 开发仓 / 非标准摆放：技能库与程序目录同级或在上级目录下
+    extra = []
+    bases = [here, os.path.dirname(here), exe_dir, os.path.dirname(exe_dir)]
+    for b in bases:
+        if not b:
+            continue
+        for name in ("HeronBo-AIGC-Prompt", "skill"):
+            extra.append(os.path.join(b, name))
+    for parent in [os.path.dirname(here), os.path.dirname(exe_dir)]:
+        try:
+            for sub in sorted(os.listdir(parent)):
+                extra.append(os.path.join(parent, sub))
+        except OSError:
+            pass
+    for p in extra:
+        if (os.path.isfile(os.path.join(p, "SKILL.md"))
+                and os.path.isdir(os.path.join(p, "references"))):
+            return p
+    return os.path.join(HERE, "..")
 
 
 SKILL_ROOT = find_skill_root()

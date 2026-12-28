@@ -76,10 +76,14 @@ def credential(host, username=""):
 
 
 # ---------------- 本地元数据 ----------------
-def prepare_local(version, notes, pkg=None):
+def prepare_local(version, notes, pkg=None, notes_md=""):
     """生成与将发布一致的 _version.json（版本号 + 更新包指纹）。返回 (meta, version.json 路径)。"""
     import 版本 as ver
     meta = ver.write_local(version=version, notes=notes, pkg=pkg)
+    if notes_md:
+        meta["notesMd"] = notes_md
+        with open(LOCAL_VERSION_JSON, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(meta, f, ensure_ascii=False, indent=2)
     return meta, LOCAL_VERSION_JSON
 
 
@@ -127,6 +131,45 @@ def changelog_notes(version):
         if title:
             items.append(title)
     return " ｜ ".join(items)
+
+
+def changelog_notes_md(version):
+    """给新版更新公告弹窗用的分组 Markdown：保留「### 新增/优化/修复」与粗体标题+一句话说明。
+
+    只写进 version.json 的 notesMd 附加字段；旧 notes（"标题1 ｜ 标题2"）保持不变，
+    老客户端和只写更新条目的 Release 正文都不受影响。
+    """
+    path = os.path.join(os.path.dirname(HERE), "CHANGELOG.md")
+    try:
+        txt = open(path, encoding="utf-8").read()
+    except OSError:
+        return ""
+    m = re.search(r"^##\s+v?%s\b(.*?)(?=^##\s+|\Z)" % re.escape(version), txt, re.S | re.M)
+    if not m:
+        return ""
+    out = []
+    for raw in m.group(1).splitlines():
+        s = raw.strip()
+        hm = re.match(r"^###\s+(.+)$", s)
+        if hm:
+            out.append("")
+            out.append("### " + hm.group(1).strip())
+            continue
+        if not s.startswith("- "):
+            continue
+        body = s[2:].strip()
+        bm = re.match(r"^\*\*(.+?)\*\*\s*[：:]\s*(.+)$", body)
+        if bm:
+            title, desc = bm.group(1).strip(), bm.group(2).strip()
+        else:
+            bold = re.match(r"^\*\*(.+?)\*\*", body)
+            title = bold.group(1).strip() if bold else ""
+            desc = body[bold.end():].lstrip("：: ") if bold else body
+        if title:
+            out.append(("- **%s**：%s" % (title, desc)) if desc else ("- **%s**" % title))
+        elif body:
+            out.append("- " + body)
+    return "\n".join(out).strip()
 
 
 def make_body(version, notes, has_setup, setup_name, has_update=True):
@@ -398,8 +441,10 @@ def verify_links(tag, files):
             name = "version.json"
         if os.path.getsize(path) > 100 * 1048576:
             continue
-        for url in ("https://gitee.com/%s/%s/releases/download/%s/%s" % (OWNER_GEE, REPO, tag, name),
-                    "https://github.com/%s/%s/releases/download/%s/%s" % (OWNER_GH, REPO, tag, name)):
+        urls = ["https://github.com/%s/%s/releases/download/%s/%s" % (OWNER_GH, REPO, tag, name)]
+        if os.path.getsize(path) <= 100 * 1048576:
+            urls.append("https://gitee.com/%s/%s/releases/download/%s/%s" % (OWNER_GEE, REPO, tag, name))
+        for url in urls:
             try:
                 size, _lm = dl.remote_info(url, timeout=25)
                 log("  验链 %s %s → %d 字节" % ("Gitee" if "gitee" in url else "GitHub", name, size))
@@ -480,14 +525,13 @@ def main():
     # 所以这一版把 version.json 记成 0.74（老客户端认 74 > 72），
     # 新客户端在 版本.py 里把它还原成 0.7.4 再比、再显示。tag 与文件名仍是 0.7.4。
     wire = a.wire_version.strip() or version
-    meta, vj = prepare_local(wire, changelog_notes(version), pkg)
+    meta, vj = prepare_local(wire, changelog_notes(version), pkg, notes_md=changelog_notes_md(version))
     body = make_body(version, meta.get("notes") or "", bool(setup),
                      gh_asset_name(os.path.basename(setup)) if setup else "", bool(up_pkg))
 
-    # 2) 上传清单（产品本体）：onedir → version.json + 更新包 zip（不发裸 exe，见上）
-    files = ([vj, up_pkg] if up_pkg else [SCORE, vj])
-    if setup:
-        files.append(setup)
+    # 2) 上传清单（产品本体）：onedir → 先传更新包 zip / 安装包，最后才传 version.json——
+    # 避免 version.json 已上线而 zip 还没传完时，客户端立刻刷到新版去下载却 404。
+    files = ([up_pkg] if up_pkg else [SCORE]) + ([setup] if setup else []) + [vj]
 
     log("== 发版预演 %s（target=%s） ==" % (tag, target))
     log("将上传：")
@@ -513,10 +557,13 @@ def main():
         return 5
 
     log("\n== 验证匿名直链 ==")
-    verify_links(tag, files)
+    links_ok = verify_links(tag, files)
     log("\nGitHub：https://%s/%s/releases/tag/%s" % ("github.com", OWNER_GH + "/" + REPO, tag))
     log("Gitee ：https://%s/%s/releases/tag/%s" % ("gitee.com", OWNER_GEE + "/" + REPO, tag))
     log("平台 releases/latest 现应指向 %s；已装用户「检查更新」即可发现。" % tag)
+    if not links_ok:
+        log("有附件直链验证未通过，请检查网络或附件后重试（已上传的 Release 不会被重复覆盖）。")
+        return 6
     return 0
 
 

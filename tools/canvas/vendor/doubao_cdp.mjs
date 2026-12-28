@@ -756,12 +756,13 @@ async function createIsolatedChat(opts = {}) {
   if (asWindow && silent) {
     // 静默：不置前。**不再挪到屏外**（2026-11-15 改）：离屏窗口 Windows 判不可见 → 页面被冻结
     // （HOME 实测输入框 45 秒渲染不出来、消息发不出去），用户从任务栏也点不回来。
-    // 这里只把窗口恢复成 normal，位置交给系统；不最小化（最小化会被冻结，2026-09-29 实测 7 分 22 秒）。
+    // 最小化不碰（2026-09-29 实测最小化会冻结）；最大化、全屏、普通窗口也一律不动 windowState
+    // （设 normal 会把最大化/全屏打回普通窗口），只有窗口真处于异常形态时才归位。
     for (let i = 0; i < 8; i++) {
       try {
         const w = await cdp.send('Browser.getWindowForTarget', { targetId: newId });
-        // 2026-11-16：用户自己最小化的窗口不恢复（normal 会直接取消最小化、抢回前台）
-        if (w && w.bounds && w.bounds.windowState === 'minimized') break;
+        const ws = w && w.bounds && w.bounds.windowState;
+        if (!ws || ws === 'minimized' || ws === 'normal' || ws === 'maximized' || ws === 'fullscreen') break;
         await cdp.send('Browser.setWindowBounds',
           { windowId: w.windowId, bounds: { windowState: 'normal' } });
         break;
@@ -1035,14 +1036,16 @@ async function ensureBrowserWindow(b, opts = {}) {
   }
   return { ok: false, why: '开出来的豆包窗口没出现（newWindow:true 返回了 ' + newId + '，但读不到窗口）' };
 }
-/** 只把窗口恢复成 normal，**绝不挪到屏外**（2026-11-15 改）。
- *  历史：以前这里挪到 -3200/-32000 想"不打扰用户"，代价是窗口整窗不可见 → Windows 判遮挡、
- *  页面被冻结（HOME 实测发送被吞、新建标签渲染 45 秒都不出来），而且用户从任务栏/托盘
- *  再也点不回豆包。现在窗口留在原处，靠 launchApp 的抗节流开关保持页面活跃。 */
+/** 保证窗口留在屏幕上可见、不最小化，但**绝不改变最大化/全屏形态、绝不挪屏外**。
+ *  只纠异常窗口态：normal / maximized / fullscreen / minimized 都原样保留。
+ *  （设 windowState:'normal' 会把最大化或 F11 全屏的窗口直接取消成全屏以外的普通小窗。） */
 async function parkWindowOffscreen(b, windowId) {
   if (windowId === undefined) return;
   for (let i = 0; i < 8; i++) {
     try {
+      const r = await b.send('Browser.getWindowBounds', { windowId });
+      const ws = r && r.bounds && r.bounds.windowState;
+      if (!ws || ws === 'normal' || ws === 'maximized' || ws === 'fullscreen' || ws === 'minimized') return;
       await b.send('Browser.setWindowBounds',
         { windowId, bounds: { windowState: 'normal' } });
       return;
@@ -1667,10 +1670,14 @@ async function hideLaunchedWindow() {
       const w = await b.send('Browser.getWindowForTarget', { targetId: tid }).catch(() => null);
       // 2026-11-16：用户自己最小化的窗口**一律不动**。setWindowBounds(normal) 会直接取消
       // 最小化，用户看到的就是「我把它最小化了，它又自己弹回来抢焦点」。
-      if (w && w.windowId !== undefined && !(w.bounds && w.bounds.windowState === 'minimized')) {
-        // 只保证 normal（不最小化、不挪屏外），窗口留在用户屏幕上，随时能点开。
-        await b.send('Browser.setWindowBounds', { windowId: w.windowId,
-          bounds: { windowState: 'normal' } }).catch(() => {});
+      const ws = w && w.bounds && w.bounds.windowState;
+      if (w && w.windowId !== undefined && ws !== 'minimized') {
+        // normal / maximized / fullscreen 一律不改窗口形态（设 normal 会把最大化/全屏变成普通窗口），
+        // 只让下面 placeIfOffscreen 在窗口真跑出屏幕时把它挪回屏幕中间。
+        if (ws !== 'normal' && ws !== 'maximized' && ws !== 'fullscreen') {
+          await b.send('Browser.setWindowBounds', { windowId: w.windowId,
+            bounds: { windowState: 'normal' } }).catch(() => {});
+        }
         // 2026-11-15 加：窗口位置是客户端自己记住的——前几次实验把它挪到屏外之后，
         // 之后每次启动都回到屏外（HOME 实测 rect=(-970,0)-(30,720)，只剩 30px 挂边）。
         // 用户表现就是「托盘里点豆包没反应、以为被工作台屏蔽了」。明显在屏外就挪回来。

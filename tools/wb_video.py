@@ -44,11 +44,14 @@ try:
     import wb_cli as cli_bridge     # 豆包 CLI 主通道（2026-11-12，CDP 仅兜底）
 except Exception:  # noqa: BLE001
     cli_bridge = None
+try:
+    import canvas_link              # 画布原生直连（豆包创作页）
+except Exception:  # noqa: BLE001
+    canvas_link = None
 
-# 2026-11-13 用户要求：默认只走 CLI，启动/准备阶段不再自动碰 CDP；
-# CDP 只能由用户在首次配置页明确切换（本地豆包，较慢）。
-# 可选值：cli（默认）/ cdp。旧的 auto 一律按 cli 处理。
-_BRIDGE_MODES = ("cli", "cdp")
+# 生成通道：默认走豆包创作页原生直连；旧的本地接管与命令行通道只作环境变量兜底。
+# 可选值：native（默认）/ cli / cdp。旧的 auto 一律按 native 处理。
+_BRIDGE_MODES = ("native", "cli", "cdp")
 
 
 class _ChannelError(RuntimeError):
@@ -69,6 +72,8 @@ def _load_bridge():
     env = (os.environ.get("HERONBO_VIDEO_BRIDGE") or "").strip().lower()
     if env in _BRIDGE_MODES:
         return env
+    if env == "auto":
+        return "native"
     try:
         val = ((pcore_mod.read_local() if pcore_mod else {}) or {}).get("VIDEO_BRIDGE", "")
         val = str(val or "").strip().lower()
@@ -76,15 +81,36 @@ def _load_bridge():
             return val
     except Exception:  # noqa: BLE001
         pass
-    return "cli"
+    return "native"
 
 
 _VIDEO_BRIDGE = _load_bridge()
 
-# (最短秒, 最长秒)：Seedance 2.5 = 5–30；2.0 / 2.0 Fast = 4–15
-MODEL_LIMIT = {"Seedance 2.5": (5, 30), "Seedance 2.0 Fast": (4, 15), "Seedance 2.0": (4, 15)}
+# (最短秒, 最长秒)：2.6 / 2.5 系 = 4–30；2.0 系 = 4–15
+MODEL_LIMIT = {
+    "Seedance 2.6": (4, 30), "Seedance 2.6 Flash": (4, 30),
+    "Seedance 2.5": (4, 30), "Seedance 2.5 Flash": (4, 30),
+    "Seedance 2.0": (4, 15), "Seedance 2.0 Fast": (4, 15), "Seedance 2.0 Mini": (4, 15),
+}
 DEFAULT_MODEL = "Seedance 2.5"          # 2026-11-17 用户要求：默认就用 2.5
 DEFAULT_RATIO = "9:16"
+
+# 画布本地模型 id 与工作台显示名对照
+_VIDEO_MODEL_IDS = {
+    "seedance 2.6": "seedance_2.6", "seedance_v2.6": "seedance_2.6",
+    "seedance 2.6 flash": "seedance_2.6_flash", "seedance_v2.6_flash": "seedance_2.6_flash",
+    "seedance 2.5": "seedance_2.5", "seedance_v2.5": "seedance_2.5",
+    "seedance 2.5 flash": "seedance_2.5_flash", "seedance_v2.5_flash": "seedance_2.5_flash",
+    "seedance 2.0": "seedance_2.0", "seedance_v2.0_std": "seedance_2.0",
+    "seedance 2.0 fast": "seedance_2.0_fast", "seedance_v2.0": "seedance_2.0_fast",
+    "seedance 2.0 mini": "seedance_2.0_mini", "seedance_v2.0_mini": "seedance_2.0_mini",
+}
+_VIDEO_MODEL_NAMES = {
+    "seedance_2.6": "Seedance 2.6", "seedance_2.6_flash": "Seedance 2.6 Flash",
+    "seedance_2.5": "Seedance 2.5", "seedance_2.5_flash": "Seedance 2.5 Flash",
+    "seedance_2.0": "Seedance 2.0", "seedance_2.0_fast": "Seedance 2.0 Fast",
+    "seedance_2.0_mini": "Seedance 2.0 Mini",
+}
 
 _LOCK = threading.Lock()
 # 正在跑的 CDP mjs 子进程：中止/取消时整棵树杀掉，别让它在后台挂着
@@ -535,10 +561,42 @@ def estimate(script, mode="sell"):
             "hi": round(hi, 1), "suggest": math.ceil(hi), "rate": rate, "mode": mode}
 
 
+def _native_model_display(model):
+    """显示名或本地 id 都尽量换成工作台显示名。"""
+    raw = str(model or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low in _VIDEO_MODEL_NAMES:
+        return _VIDEO_MODEL_NAMES[low]
+    if low in _VIDEO_MODEL_IDS:
+        return _VIDEO_MODEL_NAMES.get(_VIDEO_MODEL_IDS[low], raw)
+    for k, v in _VIDEO_MODEL_NAMES.items():
+        if k in low:
+            return v
+    return raw
+
+
+def _native_model_id(model):
+    raw = str(model or "").strip()
+    if not raw:
+        return "seedance_2.5"
+    low = raw.lower()
+    if low in _VIDEO_MODEL_NAMES:
+        return low
+    if low in _VIDEO_MODEL_IDS:
+        return _VIDEO_MODEL_IDS[low]
+    for k in sorted(_VIDEO_MODEL_IDS, key=len, reverse=True):
+        if k in low:
+            return _VIDEO_MODEL_IDS[k]
+    return raw
+
+
 def model_range(model):
-    for k, v in MODEL_LIMIT.items():
-        if k in (model or ""):
-            return v                       # (min, max)
+    disp = _native_model_display(model) or str(model or "")
+    for k in sorted(MODEL_LIMIT, key=len, reverse=True):
+        if k in disp:
+            return MODEL_LIMIT[k]        # (min, max)
     return None
 
 
@@ -985,14 +1043,14 @@ def bridge_mode():
 
 
 def set_bridge(mode):
-    """手动切换生成通道；默认 cli，cdp 只能由用户明确点选。
+    """手动切换生成通道；默认 native（豆包创作页原生直连），旧模式仅作兜底。
 
     2026-11-13 用户要求：启动时不走 CDP，避免拉起调试端口、影响正在用的豆包工作。
     """
     global _VIDEO_BRIDGE
     m = str(mode or "").strip().lower()
     if m not in _BRIDGE_MODES:
-        return {"ok": False, "error": "通道只能是 cli / cdp"}
+        return {"ok": False, "error": "通道不认识，只支持原生直连或两种兼容模式"}
     _VIDEO_BRIDGE = m
     persisted = False
     try:
@@ -1040,16 +1098,463 @@ def _read_prompt(path):
         return ""
 
 
+# ---------------- 原生直连（豆包创作页） ----------------
+_BANNED_UI_RE = re.compile(
+    r"(端口|进程|(?<![A-Za-z])ip(?![A-Za-z])|(?<![A-Za-z])pid(?![A-Za-z])|"
+    r"(?<![A-Za-z])cdp(?![A-Za-z])|(?<![A-Za-z])cli(?![A-Za-z])|"
+    r"(?<![A-Za-z])api(?![A-Za-z])|canvas\s*id|cws_|gateway|17982|"
+    r"https?://|127\.0\.0\.1|traceback)", re.IGNORECASE)
+_NATIVE = {"cancel": None, "task_id": "", "canvas_id": "", "node_id": ""}
+_NATIVE_LOCK = threading.Lock()
+_NATIVE_NODES = {}
+
+
+def _native_error_text(res, fallback):
+    """把画布返回的报错洗成能直接给用户看的一句话。"""
+    raw = ""
+    if isinstance(res, dict):
+        raw = str(res.get("error") or res.get("message") or "").strip()
+    if not raw or _BANNED_UI_RE.search(raw):
+        return fallback
+    return raw[:240]
+
+
+def _native_failed(res):
+    """判断画布返回是不是失败，返回 (是否失败, 编号, 白话提示)。"""
+    if not isinstance(res, dict):
+        return True, "OFFLINE", "画布服务没在跑，先打开画布再试"
+    code = str(res.get("code") or "").strip()
+    http_status = res.get("httpStatus")
+    if code == "AUTH_EXPIRED":
+        return True, code, _native_error_text(
+            res, "画布凭证过期了，这次没有提交生成，请再点一次生成")
+    if code == "UNCERTAIN" or res.get("uncertain"):
+        return True, "UNCERTAIN", _native_error_text(
+            res, "提交后画布没及时回话，先打开画布看看节点或任务列表有没有已经在跑的，确认没有再重试")
+    if code in ("OFFLINE", "TIMEOUT", "DISCONNECTED", "BAD_RESPONSE") or (
+            isinstance(http_status, int) and http_status >= 400):
+        return True, code or "HTTP", _native_error_text(res, "画布服务没在跑，先打开画布再试")
+    if res.get("ok") is False:
+        return True, code or "FAILED", _native_error_text(res, "画布没接住这次请求，稍后再试")
+    markers = (res.get("needConfirm"), res.get("preview"), res.get("task"), res.get("tasks"))
+    if code and not any(markers) and not res.get("ok"):
+        return True, code, _native_error_text(res, "画布没接住这次请求，稍后再试")
+    return False, "", ""
+
+
+def _native_is_cancelled(ev=None):
+    if ev is not None and ev.is_set():
+        return True
+    cur = _NATIVE.get("cancel")
+    if cur is not None and cur.is_set():
+        return True
+    with _LOCK:
+        return str(_STATE.get("stage") or "") == "cancelled"
+
+
+def _native_import_refs(pdir, images, video=""):
+    """把参考图（以及可选的参考视频）导入画布，按原顺序返回素材 id，跳过音频。"""
+    ids, errors, paths = [], [], []
+    img_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")
+    vid_exts = (".mp4", ".mov", ".webm", ".mkv")
+    for p in list(images or [])[:30]:
+        s = str(p or "").strip()
+        if s and os.path.isfile(s) and os.path.splitext(s)[1].lower() in img_exts and s not in paths:
+            paths.append(s)
+    v = str(video or "").strip()
+    if v and os.path.isfile(v) and os.path.splitext(v)[1].lower() in vid_exts and v not in paths:
+        paths.append(v)
+    for p in paths:
+        asset = canvas_link.import_media(pdir, p, name=os.path.basename(p))
+        aid = ""
+        if isinstance(asset, dict):
+            aid = str(asset.get("id") or "")
+        elif asset:
+            aid = str(asset)
+        if aid:
+            if aid not in ids:
+                ids.append(aid)
+        else:
+            err = asset.get("error") if isinstance(asset, dict) else ""
+            errors.append(_native_error_text({"error": err}, "参考图传进画布失败，检查一下素材再试"))
+    return ids, errors
+
+
+def _native_confirm_text(p, preview, nref):
+    lines = [
+        "准备用豆包创作页原生直连生成成片：",
+        "模型：%s" % (p.get("model") or DEFAULT_MODEL),
+        "时长：%s 秒" % (p.get("duration") or 15),
+        "画幅：%s" % (p.get("ratio") or DEFAULT_RATIO),
+    ]
+    quality = str(p.get("quality") or "").strip()
+    if quality:
+        lines.append("清晰度：%s" % quality.upper())
+    lines.append("参考图：%s 张" % nref)
+    lines.append("提示词：%s" % (os.path.basename(p.get("promptPath") or "") or "（缺提示词正文）"))
+    cost_text = str((preview or {}).get("costText") or "").strip()
+    if cost_text:
+        lines.append("计费提示：%s" % cost_text)
+    free_count = (preview or {}).get("freeCount")
+    if free_count not in (None, ""):
+        lines.append("当前账号剩余免费视频次数：%s 次" % free_count)
+    for warn in (preview or {}).get("warnings") or []:
+        if warn:
+            lines.append("注意：%s" % str(warn)[:120])
+    lines.append("确认后才会提交生成并消耗豆包次数；现在只做预检，不扣次数。")
+    return "\n".join(lines)
+
+
+def _native_fetch_video(pdir, assets, sid):
+    """把任务里的视频素材下载到临时文件，再走 _stash_final 归档进项目成片/。"""
+    if not canvas_link or not pdir:
+        return ""
+    tmp_root = os.path.join(os.environ.get("LOCALAPPDATA") or os.environ.get("TEMP") or ".",
+                            "HeronBo", "native_tmp")
+    try:
+        os.makedirs(tmp_root, exist_ok=True)
+    except OSError:
+        return ""
+    safe_sid = re.sub(r"[^A-Za-z0-9_-]", "", str(sid or "v"))[:24] or "v"
+    for idx, asset in enumerate(assets or []):
+        if not isinstance(asset, dict):
+            continue
+        aid = str(asset.get("id") or "").strip()
+        if not aid:
+            continue
+        ext = os.path.splitext(str(asset.get("name") or ""))[1].lower()
+        if ext not in (".mp4", ".mov", ".webm", ".mkv"):
+            ext = ".mp4"
+        tmp = os.path.join(tmp_root, "%s_%d_%d%s" % (safe_sid, int(time.time() * 1000), idx, ext))
+        got = canvas_link.download_asset(aid, tmp)
+        if not got or not os.path.isfile(got) or os.path.getsize(got) <= 0:
+            continue
+        try:
+            saved = _stash_final(pdir, got)
+        except Exception:                                        # noqa: BLE001
+            saved = ""
+        if saved and os.path.isfile(saved) and os.path.getsize(saved) > 0:
+            try:
+                if os.path.realpath(saved) != os.path.realpath(got):
+                    os.remove(got)
+            except OSError:
+                pass
+            return saved
+        try:
+            os.remove(got)
+        except OSError:
+            pass
+    return ""
+
+
+def _native_prepare_job(p):
+    """原生准备：导入参考图、向画布做一次未确认预检，把方案放进确认弹窗。"""
+    ev = _NATIVE.get("cancel")
+    pdir = str(p.get("project") or "").strip()
+
+    def _fail(msg, code="", res=None):
+        msg = _native_error_text({"error": msg}, "准备没成功，稍后再试")
+        _done_set("error", ok=False, error=msg, errorCode=code,
+                  result=res if isinstance(res, dict) else {"ok": False, "error": msg},
+                  stageName="准备失败")
+        _flow("准备失败：" + msg, "think")
+
+    if not canvas_link:
+        _fail("组件缺失，没法走豆包原生直连")
+        return
+    st = canvas_link.native_status()
+    if _native_is_cancelled(ev):
+        return
+    if not st.get("ok"):
+        _fail(_native_error_text(st, "画布服务没开，先打开画布再试"))
+        return
+    prompt_path = p.get("promptPath") or _prompt_file(pdir)
+    prompt = _read_prompt(prompt_path)
+    if not prompt.strip():
+        _fail("缺提示词正文，先在②栏把提示词写好再来")
+        return
+    _log("正在接通项目和画布…")
+    info = canvas_link.ensure(pdir)
+    cid = str((info or {}).get("id") or "")
+    if not cid:
+        _fail(_native_error_text(info, "画布不可用，先打开画布再试"))
+        return
+    _log("正在把参考图送进画布…")
+    ref_ids, ref_errors = _native_import_refs(pdir, p.get("images") or [], p.get("video") or "")
+    if _native_is_cancelled(ev):
+        return
+    for err in ref_errors[:2]:
+        _log("参考图提示：" + err)
+    if (p.get("images") or []) and not ref_ids:
+        _fail(ref_errors[0] if ref_errors else "参考图没能传进画布，检查一下素材文件再试")
+        return
+    model_in = p.get("model") or DEFAULT_MODEL
+    model_name = _native_model_display(model_in) or str(model_in)
+    model_id = _native_model_id(model_in)
+    ratio = str(p.get("ratio") or DEFAULT_RATIO).strip() or DEFAULT_RATIO
+    quality = str(p.get("quality") or "").strip()
+    try:
+        duration = clamp_duration(model_name, int(p.get("duration") or 15))
+    except (TypeError, ValueError):
+        duration = clamp_duration(model_name, 15)
+    node_id = _NATIVE_NODES.get(cid) or ""
+    _log("正在向画布做生成前预检（只核对参数，不提交、不扣次数）…")
+    res = canvas_link.generate_on_canvas(
+        cid, node_id, "video", prompt, model_id, ratio=ratio, duration=duration,
+        quality=quality, ref_asset_ids=ref_ids, confirmed=False)
+    if _native_is_cancelled(ev):
+        return
+    bad, code, msg = _native_failed(res)
+    if bad:
+        _fail(msg, code=code, res=res)
+        return
+    preview = dict(res.get("preview") or {}) if isinstance(res.get("preview"), dict) else {}
+    if preview.get("freeCount") in (None, "") and res.get("freeCount") not in (None, ""):
+        preview["freeCount"] = res.get("freeCount")
+    if not preview.get("costText"):
+        preview["costText"] = "视频生成按豆包页面规则扣次数，确认后才会提交"
+    if not preview.get("modelLabel"):
+        preview["modelLabel"] = model_name
+    sid = "native-%s-%s" % (time.strftime("%Y%m%d%H%M%S"), int(time.time() * 1000) % 1000)
+    params = {
+        "project": pdir, "promptPath": prompt_path, "prompt": prompt,
+        "model": model_name, "modelId": model_id, "ratio": ratio,
+        "duration": duration, "quality": quality,
+        "images": list(p.get("images") or []), "image": p.get("image") or "",
+        "video": p.get("video") or "", "audio": "",
+        "refAssetIds": ref_ids, "canvasId": cid, "nodeId": node_id,
+        "native": True, "nativeReady": True, "preview": preview,
+    }
+    confirm = _native_confirm_text(params, preview, len(ref_ids))
+    result = {
+        "ok": True, "state": "await_confirm", "bridge": "native", "sid": sid,
+        "model": model_name, "modelId": model_id, "duration": duration,
+        "ratio": ratio, "quality": quality, "images": len(ref_ids),
+        "canvasId": cid, "preview": preview,
+    }
+    _done_set("await_confirm", sid=sid, confirmText=confirm, params=params,
+              result=result, stageName="方案已准备")
+    _flow("豆包原生直连方案已准备：%s / %s 秒 / %s，等待你确认（未确认不扣次数）"
+          % (model_name, duration, ratio), "done")
+
+
+def _start_confirm_native(p):
+    """用户明确点确认后，才把 confirmed=True 交给画布；同一份预检只能确认一次。"""
+    req_sid = str(p.get("sid") or "")
+    with _LOCK:
+        stage = str(_STATE.get("stage") or "")
+        params = dict(_STATE.get("params") or {})
+        cur_sid = str(_STATE.get("sid") or "")
+        if stage != "await_confirm" or not params.get("native") or not params.get("nativeReady"):
+            return {"ok": False, "error": "预检结果已失效，重新点一次生成视频再确认"}
+        if not req_sid or (cur_sid and req_sid != cur_sid):
+            return {"ok": False, "error": "预检对不上，重新点一次生成视频再确认"}
+        params["nativeReady"] = False
+        params["sid"] = req_sid
+        _STATE["params"] = params
+    with _NATIVE_LOCK:
+        ev = threading.Event()
+        _NATIVE.update({"cancel": ev, "task_id": "",
+                        "canvas_id": params.get("canvasId") or "",
+                        "node_id": params.get("nodeId") or ""})
+    _reset("confirm", params)
+    _set(sid=req_sid)
+    _flow("已确认，开始提交原生生成", "tool")
+    threading.Thread(target=_native_confirm_job, args=(params, ev),
+                     daemon=True, name="native-video-confirm").start()
+    return {"ok": True, "stage": "confirm"}
+
+
+def _native_confirm_job(p, ev):
+    """提交确认生成，轮询画布任务，完成后把成片下载并归档进项目成片/。"""
+    if _native_is_cancelled(ev):
+        return
+    cid = str(p.get("canvasId") or "").strip()
+    res = canvas_link.generate_on_canvas(
+        cid, str(p.get("nodeId") or ""), "video", p.get("prompt") or "",
+        p.get("modelId") or _native_model_id(p.get("model")),
+        ratio=p.get("ratio") or DEFAULT_RATIO, duration=p.get("duration") or 15,
+        quality=p.get("quality") or "", ref_asset_ids=list(p.get("refAssetIds") or []),
+        confirmed=True)
+    tid = ""
+    if isinstance(res, dict):
+        tid = ((res.get("task") or {}).get("id")
+               or ((res.get("tasks") or [{}])[0] or {}).get("id")
+               or res.get("taskId") or "")
+    if _native_is_cancelled(ev):
+        if tid and canvas_link:
+            canvas_link.cancel_task(tid)
+        return
+    bad, code, msg = _native_failed(res)
+    if bad:
+        if code == "AUTH_EXPIRED":
+            _done_set("error", ok=False, error=msg, errorCode="AUTH_EXPIRED",
+                      result=res if isinstance(res, dict) else {"ok": False, "error": msg},
+                      stageName="生成失败")
+            _flow("凭证过期，这次没有提交生成", "think")
+            return
+        if code == "UNCERTAIN":
+            _done_set("error", ok=False, error=msg, errorCode="UNCERTAIN", uncertain=True,
+                      result=res if isinstance(res, dict) else {"ok": False, "error": msg},
+                      stageName="生成失败")
+            _flow("提交后画布没及时回话，先打开画布核对一下", "think")
+            return
+        _done_set("error", ok=False, error=msg, errorCode=code,
+                  result=res if isinstance(res, dict) else {"ok": False, "error": msg},
+                  stageName="生成失败")
+        _flow("生成失败：" + msg, "think")
+        return
+    if not tid:
+        msg = "提交没成功，去画布看看有没有开始生成"
+        _done_set("error", ok=False, error=msg, result={"ok": False, "error": msg},
+                  stageName="生成失败")
+        _flow("生成失败：" + msg, "think")
+        return
+    cid_out = str(res.get("canvasId") or cid)
+    node_id = str(res.get("nodeId") or ((res.get("task") or {}).get("nodeId")) or p.get("nodeId") or "")
+    if node_id:
+        _NATIVE_NODES[cid_out] = node_id
+    with _NATIVE_LOCK:
+        _NATIVE["task_id"] = str(tid)
+        _NATIVE["canvas_id"] = cid_out
+        _NATIVE["node_id"] = node_id
+    with _LOCK:
+        _STATE["nativeTaskId"] = str(tid)
+        _STATE["nativeCanvasId"] = cid_out
+        _STATE["nativeNodeId"] = node_id
+    _log("已提交，豆包正在生成成片…")
+    try:
+        duration_sec = int(p.get("duration") or 10)
+    except (TypeError, ValueError):
+        duration_sec = 10
+    deadline = time.monotonic() + max(20 * 60, duration_sec * 40)
+    silent_since = 0.0
+    warned = False
+    last_msg = ""
+    while True:
+        if _native_is_cancelled(ev):
+            return
+        if time.monotonic() > deadline:
+            msg = "等得太久还没出片，去画布看看任务是不是还在跑"
+            _done_set("error", ok=False, error=msg, errorCode="TIMEOUT",
+                      result={"ok": False, "error": msg, "taskId": tid},
+                      stageName="没拿到成片")
+            _flow("生成失败：" + msg, "think")
+            return
+        tk = canvas_link.get_task(tid)
+        st = (tk or {}).get("status") if isinstance(tk, dict) else ""
+        if not st:
+            now = time.monotonic()
+            if not silent_since:
+                silent_since = now
+            if now - silent_since >= 120 and not warned:
+                warned = True
+                _log("画布那边一直没回消息，去画布看看任务还在不在跑")
+            if ev.wait(4.0):
+                return
+            continue
+        silent_since = 0.0
+        try:
+            pr = float(tk.get("progress") or 0)
+        except (TypeError, ValueError):
+            pr = 0.0
+        with _LOCK:
+            cur_pct = float(_STATE.get("pct") or 0)
+            _STATE["pct"] = max(cur_pct, min(95.0, max(0.0, pr)))
+        msg = str(tk.get("message") or tk.get("progressText") or "").strip()
+        if msg and msg != last_msg:
+            last_msg = msg
+            _log(msg)
+        if st == "done":
+            assets = tk.get("assets") if isinstance(tk.get("assets"), list) else []
+            vids = [a for a in assets if isinstance(a, dict) and str(a.get("kind") or "video") == "video"]
+            if not vids:
+                vids = [a for a in assets if isinstance(a, dict)]
+            if not vids:
+                msg = "画布说好了，但没拿到成片文件，去画布卡片看看"
+                _done_set("error", ok=False, error=msg,
+                          result={"ok": False, "error": msg, "taskId": tid},
+                          stageName="没拿到成片")
+                _flow("生成失败：" + msg, "think")
+                return
+            saved = _native_fetch_video(p.get("project"), vids, p.get("sid") or "")
+            if not saved:
+                msg = "成片没下载下来，去画布卡片看看再试"
+                _done_set("error", ok=False, error=msg,
+                          result={"ok": False, "error": msg, "taskId": tid},
+                          stageName="没拿到成片")
+                _flow("生成失败：" + msg, "think")
+                return
+            _done_set("done", video=saved, result={
+                "ok": True, "state": "done", "bridge": "native", "taskId": tid,
+                "nodeId": node_id, "canvasId": cid_out, "assets": assets,
+                "preview": p.get("preview") or {},
+            }, stageName="成片已生成")
+            _flow("成片已生成：" + saved, "done")
+            return
+        if st == "error":
+            err = _native_error_text(
+                {"error": tk.get("error") or tk.get("message")},
+                "生成没成功，去画布卡片看看详情")
+            _done_set("error", ok=False, error=err, result={
+                "ok": False, "state": "error", "bridge": "native", "taskId": tid,
+                "assets": tk.get("assets") if isinstance(tk.get("assets"), list) else [],
+            }, stageName="没拿到成片")
+            _flow("生成失败：" + err, "think")
+            return
+        if st == "cancelled":
+            _done_set("cancelled", ok=False, error="", result={
+                "ok": False, "state": "cancelled", "taskId": tid,
+            }, stageName="已取消")
+            return
+        if ev.wait(4.0):
+            return
+
+
+def _cancel_native(sid, st=None):
+    st = st or snapshot()
+    with _NATIVE_LOCK:
+        ev = _NATIVE.get("cancel")
+        if ev is not None:
+            ev.set()
+        tid = str(_NATIVE.get("task_id") or "")
+        _NATIVE["task_id"] = ""
+    with _LOCK:
+        params = dict(_STATE.get("params") or {})
+        if params.get("native") and params.get("nativeReady"):
+            params["nativeReady"] = False
+            _STATE["params"] = params
+    if tid and canvas_link:
+        r = canvas_link.cancel_task(tid)
+        msg = "已停止接收；豆包那边已经开始跑的任务不会退回次数"
+    else:
+        r = {"ok": True}
+        msg = "已取消，这次没有提交任务"
+    stage = str(st.get("stage") or "")
+    if st.get("running") or stage in ("prepare", "await_confirm", "confirm"):
+        _done_set("cancelled", ok=False, error="", result={
+            "ok": False, "state": "cancelled", "sid": sid, "taskId": tid, "message": msg,
+        }, stageName="已取消")
+        _flow("已取消视频任务", "think")
+    return {"ok": True, "state": "cancelled", "sid": sid, "result": r, "message": msg}
+
+
 # ---------------- 后台线程 ----------------
 def start_prepare(p):
     if is_busy():
         return {"ok": False, "error": "已有视频任务在跑，等它结束"}
     p = dict(p or {})
+    if _VIDEO_BRIDGE == "native":
+        with _NATIVE_LOCK:
+            _NATIVE.update({"cancel": threading.Event(), "task_id": "", "canvas_id": "", "node_id": ""})
     _reset("prepare", p)
-    _flow("开始准备视频方案（只读、不生成、不扣点）", "tool")
+    _flow("开始准备视频方案（只读、不生成、不扣次数）", "tool")
 
     def _job():
         try:
+            if _VIDEO_BRIDGE == "native":
+                _native_prepare_job(p)
+                return
             if _use_cli():
                 sid = "cli-%s-%s" % (time.strftime("%Y%m%d%H%M%S"),
                                      int(time.time() * 1000) % 1000)
@@ -1131,6 +1636,8 @@ def start_confirm(p):
     p = dict(p or {})
     if not p.get("sid"):
         return {"ok": False, "error": "confirm 缺 sid"}
+    if p.get("native"):
+        return _start_confirm_native(p)
     _reset("confirm", p)
     _set(sid=p["sid"])
     _flow("已确认，开始生成成片", "tool")
@@ -1231,6 +1738,10 @@ def start_confirm(p):
 
 
 def cancel_now(sid):
+    cur = snapshot()
+    params = cur.get("params") or {}
+    if params.get("native") or _VIDEO_BRIDGE == "native":
+        return _cancel_native(sid, cur)
     # 先把正在跑的桥进程整棵树杀掉，再发取消指令——免得旧进程还在后台挂着出片
     _kill_cdp_proc()
     try:
@@ -1251,6 +1762,12 @@ def abort_all():
     动作流那条主进程由 agent_bridge.stop_current() 杀；这里补视频生成这条独立通道，
     免得只杀了 agent 父进程，生视频的 CLI / mjs 还在后台跑。
     """
+    cur = snapshot()
+    params = cur.get("params") or {}
+    if params.get("native") or _VIDEO_BRIDGE == "native":
+        if cur.get("running") or cur.get("stage") in ("prepare", "await_confirm", "confirm"):
+            _cancel_native(cur.get("sid") or "", cur)
+        return {"ok": True, "killed": 0}
     killed = 0
     if _kill_cdp_proc():
         killed += 1
@@ -1302,6 +1819,7 @@ def api_prepare(pdir, b, visible=False):
     inp = resolve_inputs(pdir)
     model = b.get("model") or DEFAULT_MODEL
     ratio = b.get("ratio") or DEFAULT_RATIO
+    quality = str(b.get("quality") or "").strip()
     est = estimate(inp.get("speech") or "", "sell")
     settled = _settled_duration(pdir)
     if settled:
@@ -1315,6 +1833,7 @@ def api_prepare(pdir, b, visible=False):
         "audio": inp.get("audio") or "",
         "video": inp.get("video") or "",
         "promptPath": inp.get("promptPath"), "model": model, "ratio": ratio,
+        "quality": quality,
         "duration": duration, "form": inp.get("form"), "estimate": est,
         "timeout": int(b.get("timeout") or 500), "visible": bool(visible)})
 
@@ -1323,9 +1842,17 @@ def api_confirm(pdir, b):
     b = b or {}
     st = snapshot()
     sid = b.get("sid") or st.get("sid")
+    params = st.get("params") or {}
+    if params.get("native") or _VIDEO_BRIDGE == "native":
+        if not sid or str(sid) != str(st.get("sid") or ""):
+            return {"ok": False, "error": "预检对不上，重新点一次生成视频再确认"}
+        if st.get("stage") != "await_confirm" or not params.get("native") or not params.get("nativeReady"):
+            return {"ok": False, "error": "预检结果已失效，重新点一次生成视频再确认"}
+        req = dict(params)
+        req["sid"] = str(sid)
+        return start_confirm(req)
     if not sid:
         return {"ok": False, "error": "缺 sid（先 prepare）"}
-    params = st.get("params") or {}
     model = params.get("model") or b.get("model") or DEFAULT_MODEL
     ratio = b.get("ratio") or params.get("ratio") or DEFAULT_RATIO
     duration = clamp_duration(
@@ -1346,6 +1873,8 @@ def api_confirm(pdir, b):
 def api_cancel(pdir, b):
     b = b or {}
     sid = b.get("sid") or snapshot().get("sid")
+    if not sid and _VIDEO_BRIDGE == "native":
+        return cancel_now("")
     if not sid:
         return {"ok": False, "error": "缺 sid"}
     return cancel_now(sid)
@@ -1354,6 +1883,8 @@ def api_cancel(pdir, b):
 def api_dismiss(pdir, b):
     """清掉已收尾（done/error）但没看过的任务残留——恢复弹窗给用户看完后调，下次点
     「生成视频」不再弹旧结果。2026-10-10（m11686 2.3①）。"""
+    with _NATIVE_LOCK:
+        _NATIVE.update({"task_id": "", "canvas_id": "", "node_id": ""})
     with _LOCK:
         if _STATE.get("running"):
             return {"ok": False, "error": "任务还在跑，不能清"}

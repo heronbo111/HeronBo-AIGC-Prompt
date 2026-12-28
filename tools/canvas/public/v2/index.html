@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>HeronBo 画布</title>
+  <script>window.__CANVAS_TOKEN__ = "__TOKEN_VALUE__";</script>
+  <link rel="icon" type="image/png" href="./heronbo-logo.png">
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/layout.css">
+  <link rel="stylesheet" href="./styles/node.css">
+  <link rel="stylesheet" href="./styles/composer.css">
+  <link rel="stylesheet" href="./styles/tools.css">
+  <link rel="stylesheet" href="./styles/assembly.css">
+  <link rel="stylesheet" href="./styles/agent.css">
+  <link rel="stylesheet" href="./styles/miaoda-dna.css">
+</head>
+<body>
+  <!-- 顶部胶囊栏 -->
+  <header id="topbar" class="hb-topbar">
+    <div class="hb-topbar-left">
+      <img class="hb-logo" src="./heronbo-logo.png" alt="HeronBo" draggable="false">
+      <div class="hb-canvas-title-wrap">
+        <input id="canvasTitleInput" class="hb-canvas-title" type="text" value="加载中…" maxlength="60" spellcheck="false" aria-label="画布名称">
+        <span id="saveStateBadge" class="hb-save-badge" data-state="saved">已保存</span>
+      </div>
+      <button id="nativeStatusPill" class="hb-native-pill" type="button" title="点一下查看豆包连接状态并刷新模型">
+        <span class="hb-native-dot"></span><span class="hb-native-text">正在连接豆包…</span>
+      </button>
+    </div>
+    <div class="hb-topbar-center">
+      <button id="btnUndo" class="hb-icon-btn" type="button" title="撤销（Ctrl+Z）" aria-label="撤销" disabled></button>
+      <button id="btnRedo" class="hb-icon-btn" type="button" title="重做（Ctrl+Shift+Z）" aria-label="重做" disabled></button>
+      <span class="hb-topbar-divider"></span>
+      <button id="btnAutoLayout" class="hb-soft-btn" type="button" title="把画布上的节点排整齐">整理画布</button>
+    </div>
+    <div class="hb-topbar-right">
+      <button id="btnAssetsPanel" class="hb-soft-btn" type="button" title="打开素材和角色面板">素材</button>
+      <button id="btnInspectorPanel" class="hb-soft-btn" type="button" title="打开节点详情和生成进度">详情与进度</button>
+      <button id="btnAgent" class="hb-soft-btn hb-accent-soft" type="button" title="与 AI 对话：聊想法、出图出片、拆脚本改画布">✦ 与 AI 对话</button>
+      <button id="btnTheme" class="hb-icon-btn" type="button" title="切换浅色 / 深色外观" aria-label="切换深浅色"></button>
+      <button id="btnHelp" class="hb-icon-btn" type="button" title="查看快捷键和用法" aria-label="帮助">?</button>
+    </div>
+  </header>
+
+  <!-- 画布舞台 -->
+  <main id="stage" class="hb-stage">
+    <div class="md-sky" id="mdSky" aria-hidden="true">
+      <i class="md-orb o1"></i><i class="md-orb o2"></i><i class="md-orb o3"></i>
+      <i class="md-orb o4"></i><i class="md-orb o5"></i><i class="md-orb o6"></i>
+    </div>
+    <div id="viewport" class="hb-viewport">
+      <div id="gridPlane" class="hb-grid-plane" aria-hidden="true"></div>
+      <div id="world" class="hb-world">
+        <svg id="edgesSvg" class="hb-edges-svg" width="10" height="10" aria-hidden="true">
+          <g id="edgesGroup"></g>
+          <path id="tempWire" class="hb-temp-wire hidden" d="" fill="none"></path>
+        </svg>
+        <div id="nodesLayer" class="hb-nodes-layer"></div>
+      </div>
+    </div>
+    <div id="guidesLayer" class="hb-guides-layer" aria-hidden="true"></div>
+    <div id="marqueeBox" class="hb-marquee hidden" aria-hidden="true"></div>
+
+    <!-- 空画布引导 -->
+    <div id="emptyState" class="hb-empty-state hidden">
+      <div class="hb-empty-card">
+        <div class="hb-empty-badge">HeronBo 无限画布</div>
+        <h1>把分镜、角色和成片连成一条线</h1>
+        <p>在下方输入框写一句画面就能出图；也可以挑一个常用流程，一键铺好节点和连线（铺模板不扣费）。</p>
+        <div id="emptyTemplates" class="hb-empty-templates"></div>
+        <div class="hb-empty-tips">右键空白处直接建卡 · 滚轮上下平移 · Shift+滚轮左右平移 · Ctrl+滚轮缩放 · 空格/右键拖动画布</div>
+      </div>
+    </div>
+  </main>
+
+  <!-- 左侧竖向工具条 -->
+  <nav id="leftRail" class="hb-left-rail" aria-label="画布工具栏">
+    <button id="railAdd" class="hb-rail-btn hb-rail-add" type="button" title="添加节点或模板（也可以双击画布空白处）" aria-label="添加"></button>
+    <div class="hb-rail-sep"></div>
+    <button id="railSelect" class="hb-rail-btn active" type="button" data-rail-tool="select" title="选择 / 框选（V）" aria-label="选择"></button>
+    <button id="railHand" class="hb-rail-btn" type="button" data-rail-tool="hand" title="移动画布（按住空格也可以）" aria-label="抓手"></button>
+    <div class="hb-rail-sep"></div>
+    <button id="railUpload" class="hb-rail-btn" type="button" title="上传图片、视频或音频到画布" aria-label="上传素材"></button>
+    <button id="railText" class="hb-rail-btn" type="button" title="新建文本 / 提示词便签" aria-label="文本便签"></button>
+    <button id="railSubjects" class="hb-rail-btn" type="button" title="角色主体库（管理人物三视图、定妆照等参考主体）" aria-label="角色主体库"></button>
+    <button id="railStoryboard" class="hb-rail-btn" type="button" title="分镜脚本拆解：帮你把文案拆成镜头卡片" aria-label="分镜拆解"></button>
+    <button id="railKit" class="hb-rail-btn" type="button" title="一键铺好分镜工作流模板（不会自动扣费）" aria-label="分镜模板"></button>
+  </nav>
+
+  <!-- + 添加菜单 -->
+  <div id="addMenu" class="hb-pop-card hb-add-menu hidden" role="menu"></div>
+
+  <!-- 左侧资产抽屉 -->
+  <aside id="assetsDrawer" class="hb-side-drawer hb-assets-drawer hidden" aria-label="素材面板">
+    <div class="hb-drawer-head">
+      <div class="hb-drawer-title">素材与角色</div>
+      <button id="assetsClose" class="hb-icon-btn" type="button" title="收起素材面板" aria-label="关闭素材面板"></button>
+    </div>
+    <div id="assetsTabs" class="hb-seg-tabs" role="tablist">
+      <button type="button" class="active" data-tab="canvas" role="tab">本画布</button>
+      <button type="button" data-tab="all" role="tab">全部素材</button>
+      <button type="button" data-tab="subjects" role="tab">角色主体</button>
+    </div>
+    <div id="assetsBody" class="hb-drawer-scroll"></div>
+  </aside>
+
+  <!-- 节点选中悬浮工具条 -->
+  <div id="nodeToolbar" class="hb-node-toolbar hidden" data-nodrag="true"></div>
+
+  <!-- 小地图 -->
+  <div id="minimapBox" class="hb-minimap hidden">
+    <canvas id="minimapCanvas" width="200" height="140"></canvas>
+  </div>
+
+  <!-- 左下角缩放与小地图胶囊 -->
+  <div id="canvasDock" class="hb-canvas-dock" data-nodrag="true">
+    <button id="zoomOut" class="hb-icon-btn" type="button" title="缩小" aria-label="缩小"></button>
+    <button id="zoomLabel" class="hb-zoom-label" type="button" title="点一下恢复 100%">100%</button>
+    <button id="zoomIn" class="hb-icon-btn" type="button" title="放大" aria-label="放大"></button>
+    <span class="hb-dock-sep"></span>
+    <button id="fitViewBtn" class="hb-icon-btn" type="button" title="看全所有节点" aria-label="适应画布"></button>
+    <button id="snapToggle" class="hb-icon-btn active" type="button" title="对齐吸附开关" aria-label="对齐吸附"></button>
+    <button id="minimapToggle" class="hb-icon-btn" type="button" title="展开 / 收起小地图" aria-label="小地图"></button>
+  </div>
+
+  <!-- 底部常驻生成坞 -->
+  <section id="composer" class="hb-composer" data-nodrag="true" aria-label="生成输入框">
+    <div id="composerTopBar" class="hb-composer-topbar">
+      <span id="composerTargetHint" class="hb-composer-target">新建模式 · 生成后放在当前视野中间</span>
+      <div class="hb-composer-top-actions">
+        <button id="composerClearBtn" class="hb-text-btn hidden" type="button">清空</button>
+        <button id="composerUnbindBtn" class="hb-text-btn hidden" type="button">取消选中</button>
+      </div>
+    </div>
+    <div id="composerRefBar" class="hb-composer-refbar">
+      <div id="composerRefs" class="hb-composer-refs"></div>
+      <button id="composerAddRef" class="hb-add-ref-btn" type="button" title="从本地或素材库里挑参考图">+ 参考</button>
+    </div>
+    <textarea id="composerPrompt" class="hb-composer-input" rows="2" placeholder="写下想要的画面，比如：一位主讲人坐在明亮的书房里讲解产品，中近景，自然光，桌面简洁… 输入 @ 引用参考图或角色"></textarea>
+    <div class="hb-composer-bottom">
+      <div id="composerParams" class="hb-composer-params"></div>
+      <div class="hb-composer-sendbox">
+        <span id="composerCostHint" class="hb-composer-cost">正在查剩余次数…</span>
+        <button id="composerJimeng" class="hb-composer-jimeng" type="button" title="用即梦官方积分出图或出片，不扣豆包次数；点完也会先看确认卡">即梦一键生成</button>
+        <button id="composerSend" class="hb-composer-send" type="button" title="点击后会先弹出确认卡，确认后才开始生成">生成</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- @ 提及菜单 -->
+  <div id="mentionMenu" class="hb-pop-card hb-mention-menu hidden" role="listbox"></div>
+
+  <!-- 右侧详情与队列抽屉 -->
+  <aside id="inspectorDrawer" class="hb-side-drawer hb-inspector-drawer hidden" aria-label="详情与进度">
+    <div class="hb-drawer-head">
+      <div class="hb-drawer-title">详情与生成进度</div>
+      <button id="inspectorClose" class="hb-icon-btn" type="button" title="收起面板" aria-label="关闭详情"></button>
+    </div>
+    <div id="inspectorBody" class="hb-inspector-body"></div>
+    <div class="hb-queue-section">
+      <div class="hb-queue-title">生成进度</div>
+      <div id="taskQueueBody" class="hb-queue-body"></div>
+    </div>
+  </aside>
+
+  <!-- AI 画布助手悬浮卡 -->
+  <button id="btnChatFloat" class="hb-chat-fab" type="button" title="与 AI 对话：让 Agent 帮你创作"><span class="hb-chat-fab-ic">✦</span><span>与 AI 对话</span></button>
+  <aside id="agentPanel" class="hb-agent-panel hidden" aria-label="与 AI 对话"></aside>
+
+  <!-- 全局基础层 -->
+  <div id="modalRoot" class="hb-modal-root"></div>
+  <div id="ctxMenu" class="hb-ctx-root"></div>
+  <div id="toastRoot" class="hb-toast-root" aria-live="polite"></div>
+  <input type="file" id="fileInput" hidden multiple accept="image/*,video/*,audio/*">
+  <div id="hbFxLayer" class="hb-fx-layer" aria-hidden="true"></div>
+
+  <script src="./js/travel-lens.bundle.js"></script>
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>

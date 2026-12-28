@@ -35,7 +35,9 @@ from ctypes import wintypes
 
 _EXE = "DoubaoWork.exe"
 SW_HIDE, SW_SHOW, SW_RESTORE, SW_SHOWNOACTIVATE = 0, 5, 9, 4
+SW_SHOWNA = 8                     # 按当前尺寸位置显示不激活（不会取消最大化/最小化）
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER = 0x1, 0x2, 0x4
+SWP_FRAMECHANGED = 0x20
 SWP_NOACTIVATE = 0x10
 GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080     # 有它 = 不进任务栏、不进 Alt-Tab
@@ -199,10 +201,10 @@ def _restore_taskbar(h):
     单独成函数是为了守场线程每轮都能"纠正"：任何一次误加 TOOLWINDOW 都会在 2 秒内被摘掉，
     用户不会再出现"图标不见了 / 像被最小化"。
 
-    2026-11-16（用户报「最小化魔改版豆包会自己拉起来抢焦点」）：这里原来只要
-    `IsIconic` 就 `SW_RESTORE`，而守场线程每 2 秒跑一轮 —— 用户刚最小化，下一轮就被
-    还原并置前。**只修样式位，绝不改显示状态**：最小化的窗口一律不碰，
-    `SW_SHOWNOACTIVATE` 也只在没最小化时才用来刷新任务栏图标。
+    只修样式位、绝不改变窗口的显示形态：最小化的窗口一律不碰。
+    注意不能用 `SW_SHOWNOACTIVATE`（值 4）——它按「最近的常规尺寸」显示，会把最大化窗口
+    还原成普通小窗（用户报「开着创作台启动魔改豆包，全屏变窗口」就是这个引起的）。
+    改用 `SW_SHOWNA`（值 8，按当前尺寸位置显示不激活）并配 `SWP_FRAMECHANGED` 刷新任务栏样式。
     """
     try:
         user32 = ctypes.windll.user32
@@ -219,7 +221,9 @@ def _restore_taskbar(h):
                                   (ex & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW)
             fixed = True
         if fixed:
-            user32.ShowWindow(h, SW_SHOWNOACTIVATE)   # 让任务栏重建图标，但不抢前台
+            user32.SetWindowPos(h, 0, 0, 0, 0, 0,
+                                SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+            user32.ShowWindow(h, SW_SHOWNA)          # 保持当前最大化/普通尺寸刷新任务栏图标，不抢前台
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -292,7 +296,7 @@ def _restore_visible(activate=False):
                     user32.SetWindowLongW(h, GWL_EXSTYLE, (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW)
                 if user32.IsIconic(h):                    # 最小化会冻结渲染，先还原
                     user32.ShowWindow(h, SW_RESTORE)
-                user32.ShowWindow(h, SW_SHOWNOACTIVATE)   # 显示但不激活
+                user32.ShowWindow(h, SW_SHOWNA)           # 按当前尺寸显示不激活，保持最大化不变
                 r = wintypes.RECT()
                 if user32.GetWindowRect(h, ctypes.byref(r)) and r.left <= -3000:
                     # 2026-11-30 用户报「又被扔到屏幕最左侧」：原来固定挪到 (80,80)，

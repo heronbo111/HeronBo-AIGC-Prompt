@@ -2,10 +2,14 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const fsp = fs.promises;
-const { grabLatest, baselineSrcs, listPages } = require('./cdp_grab');
 const { DEFAULT_PRICING, estimatePoints } = require('./pricing');
-const builtin = require('./builtin-canvas');
 const cliBridge = require('./cli_bridge');
+const { resolveModel, listProviders, normalizeGenerateParams } = require('./models');
+const { ExternalProvider, downloadBuffer } = require('./providers');
+const { DreaminaCliProvider, cleanupOutputs } = require('./dreamina_cli');
+const { getNativeBridge, humanizeError } = require('./doubao-native');
+
+const RESULT_VERSION_LIMIT = 24;
 
 /** 从文件头读宽高。没装解码库，就自己拆 JPEG/PNG 头——只为了卡片能显示正确尺寸。 */
 function probeSize(buffer) {
@@ -30,12 +34,36 @@ function probeSize(buffer) {
   return { w: 0, h: 0 };
 }
 
+/** 浅拷贝一份纯数据，避免任务之间共用同一个对象引用互相改。 */
+function clonePlain(value) {
+  if (value === null || typeof value !== 'object') return value;
+  try { return JSON.parse(JSON.stringify(value)); } catch { return Array.isArray(value) ? value.slice() : { ...value }; }
+}
+
+function firstNonEmpty(...values) {
+  for (const value of values) {
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && value.trim() === '') continue;
+    return value;
+  }
+  return '';
+}
+
+function stringList(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const item of value) {
+    const id = String(item || '').trim();
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 /**
  * 生成任务队列。
  *
- * 为什么分两条车道：视频一单要等好几分钟，如果和图片共用一条队列，
- * 后面排着的图片全被堵住；反过来图片偶尔并发两张也没问题。
- * 网关自己有 RPM 限制（默认 20），这里的并发刻意保守。
+ * 图片车道一次跑 2 个，视频车道一次跑 1 个；多张图片会拆成多个独立任务排在图片车道里，
+ * 各自出结果、各自回写同一节点的版本列表。
  */
 class Lane {
   constructor(limit) {
@@ -67,44 +95,104 @@ class Lane {
 }
 
 /**
- * 引擎选择：显式指定优先，否则按配置里的 generator（默认 gateway，等 CLI 跑通再切）。
- * cli = 豆包官方命令行；gateway = CDP 桥；builtin = 客户端内置画布。
+ * 引擎选择：外部渠道模型走 provider；明确要命令行才走 cli；其余豆包模型默认走创作页原生通道。
+ * 旧的客户端内置模拟通道已经下线，传 builtin / gateway / cdp 都统一按原生通道处理。
  */
 function engineOf(input, config) {
-  const asked = String((input && input.engine) || '').trim();
-  if (asked === 'builtin') return 'builtin';
-  if (asked === 'gateway' || asked === 'cdp') return 'gateway';
+  const asked = String((input && input.engine) || '').trim().toLowerCase();
+  const modelRef = resolveModel(input && input.model, config);
+  if (modelRef.external) return 'provider';
   if (asked === 'cli') return 'cli';
-  // 默认走豆包官方命令行（doubao.exe）：整个过程不打开、不点击豆包客户端。
-  // CDP 那套要操作客户端界面，不能当默认——只有显式传 engine=gateway 才用。
-  const wanted = String((config && config.generator) || 'cli').trim();
-  if (wanted === 'cdp' || wanted === 'gateway') return 'gateway';
-  if (wanted === 'builtin') return 'builtin';
-  return 'cli';
+  if (asked === 'native' || asked === 'builtin' || asked === 'gateway' || asked === 'cdp') return 'native';
+  const wanted = String((config && config.generator) || 'native').trim().toLowerCase();
+  if (wanted === 'cli') return 'cli';
+  return 'native';
 }
 
 class TaskManager {
-  constructor({ store, getGateway, ledger = null, log = () => {} }) {
+  constructor({ store, getGateway, ledger = null, log = () => {}, nativeBridge = null, native = null, bridge = null }) {
     this.store = store;
     this.getGateway = getGateway;
     this.ledger = ledger;
     this.log = log;
     this.tasks = new Map();
     this.lanes = { image: new Lane(2), video: new Lane(1) };
+    this.nativeBridge = nativeBridge || native || bridge || null;
+    this.persistQueues = new Map();
+    this.mediaQueue = Promise.resolve();
   }
 
-  create(input) {
+  /** 素材落库串行排队：多张任务同时完成时不会抢同一个临时文件，素材台账也不会互相覆盖。 */
+  saveMediaSafe(buffer, meta) {
+    const run = this.mediaQueue.then(() => this.store.saveMedia(buffer, meta));
+    this.mediaQueue = run.then(() => {}, () => {});
+    return run;
+  }
+
+  /** 取原生执行桥；测试或外部可提前注入，平时用进程内共享实例。 */
+  getNative() {
+    if (this.nativeBridge) return this.nativeBridge;
+    this.nativeBridge = getNativeBridge(this.store);
+    return this.nativeBridge;
+  }
+
+  /**
+   * 新建任务。原生生成要求 confirmed 严格等于布尔 true，否则直接抛 NEED_CONFIRM、不入队、不提交。
+   * 图片一次要 N 张时拆成 N 个独立原生任务，共用同一个目标节点和批次标识，返回第一个任务（附带 batch 数组）；
+   * 需要直接拿全部任务时用 createBatch。
+   */
+  create(input = {}) {
+    const config = (this.store && typeof this.store.getConfig === 'function' ? this.store.getConfig() : null) || {};
+    const engine = engineOf(input, config);
+    if (engine !== 'native') return this.createLegacy(input, config, engine);
+
+    if (!input || input.confirmed !== true) {
+      const error = new Error('还没有确认，所以没提交生成');
+      error.code = 'NEED_CONFIRM';
+      error.status = 400;
+      throw error;
+    }
+
+    const normalized = this.normalizeNativeInput(input);
+    const rawSnap = clonePlain(input.paramsSnapshot) || {};
+    const tool = String(firstNonEmpty(input.tool, rawSnap.tool)).trim();
+    const isTool = Boolean(tool);
+    const units = (!isTool && normalized.kind === 'image') ? Math.max(1, normalized.count || 1) : 1;
+    const batchId = 'b' + crypto.randomBytes(6).toString('hex');
+    const created = [];
+    for (let index = 0; index < units; index += 1) {
+      created.push(this.spawnNativeTask(input, normalized, { batchId, index, total: units, tool }));
+    }
+    if (created.length === 1) return created[0];
+    const first = created[0];
+    first.batch = created;
+    first.batchTasks = created;
+    first.batchIds = created.map((item) => item.id);
+    return first;
+  }
+
+  /** 新建并返回本次产生的全部任务（多张图片时长度等于张数）。 */
+  createBatch(input = {}) {
+    const first = this.create(input);
+    if (first && Array.isArray(first.batch)) return first.batch.slice();
+    return first ? [first] : [];
+  }
+
+  /** 外部渠道与命令行旧任务：保持原来的字段形状与车道，不影响原生任务。 */
+  createLegacy(input, config, engine) {
     const id = 't' + crypto.randomBytes(8).toString('hex');
+    const modelRef = resolveModel(input.model, config);
     const task = {
       id,
-      engine: engineOf(input, this.store.getConfig() || {}),
+      engine,
       kind: input.kind === 'video' ? 'video' : 'image',
       canvasId: String(input.canvasId || ''),
       nodeId: String(input.nodeId || ''),
       prompt: String(input.prompt || ''),
       ratio: String(input.ratio || ''),
       quality: String(input.quality || ''),
-      model: String(input.model || ''),
+      model: modelRef.external ? modelRef.model : String(input.model || ''),
+      providerId: modelRef.external ? modelRef.providerId : '',
       count: Number(input.count) || 1,
       duration: Number(input.duration) || 5,
       refAssetIds: Array.isArray(input.refAssetIds) ? input.refAssetIds.slice(0, 8).map(String) : [],
@@ -113,12 +201,16 @@ class TaskManager {
       builtinItemId: String(input.builtinItemId || ''),
       status: 'queued',
       message: '排队中',
+      progress: 0,
+      progressText: '',
       assets: [],
       createdAt: Date.now(),
       startedAt: 0,
       finishedAt: 0,
       error: '',
       cancelled: false,
+      settled: false,
+      finalized: false,
     };
     task.points = pointsFor(task, (this.store.getConfig() || {}).pricing);
     task.pointsEstimated = true;
@@ -129,7 +221,148 @@ class TaskManager {
     task.message = task.kind === 'video'
       ? `排队中（视频任务单车道，前面还有 ${Math.max(0, ahead - 1)} 个）`
       : `排队中（前面还有 ${Math.max(0, ahead - 1)} 个）`;
+    task.progressText = task.message;
     lane.add(() => this.runTask(task)).catch((error) => this.fail(task, error));
+    return task;
+  }
+
+  /** 用统一模型规则把入参整理成合法范围（比例、清晰度、时长、张数、参考素材都在这里过一遍）。 */
+  normalizeNativeInput(input) {
+    const rawSnap = clonePlain(input.paramsSnapshot) || {};
+    const pick = (primary, fallback) => (primary !== undefined && primary !== null ? primary : fallback);
+    const refSource = Array.isArray(input.refAssetIds) ? input.refAssetIds : rawSnap.refAssetIds;
+    const opts = {};
+    if (this.store && typeof this.store.getAsset === 'function') opts.getAsset = (id) => this.store.getAsset(id);
+    return normalizeGenerateParams({
+      kind: pick(input.kind, rawSnap.kind),
+      model: pick(input.model, rawSnap.model),
+      ratio: pick(input.ratio, rawSnap.ratio),
+      quality: pick(input.quality, rawSnap.quality),
+      count: pick(input.count, rawSnap.count),
+      duration: pick(input.duration, rawSnap.duration),
+      transparent: input.transparent === true || rawSnap.transparent === true,
+      refAssetIds: Array.isArray(refSource) ? refSource : [],
+    }, opts);
+  }
+
+  /** 建一条原生任务并排进对应车道，工具与普通生成走同一套字段和调度。 */
+  spawnNativeTask(input, normalized, meta = {}) {
+    const id = 't' + crypto.randomBytes(8).toString('hex');
+    const config = (this.store && typeof this.store.getConfig === 'function' ? this.store.getConfig() : null) || {};
+    const rawSnap = clonePlain(input.paramsSnapshot) || {};
+    const tool = String(meta.tool || '').trim();
+    const isTool = Boolean(tool);
+    const snapToolParams = rawSnap.toolParams && typeof rawSnap.toolParams === 'object' ? rawSnap.toolParams : {};
+    const inputToolParams = input.toolParams && typeof input.toolParams === 'object' ? input.toolParams : snapToolParams;
+    const toolParams = clonePlain(inputToolParams) || {};
+    const sourceAssetId = String(firstNonEmpty(input.sourceAssetId, rawSnap.sourceAssetId)).trim();
+    const sourceNodeId = String(firstNonEmpty(input.sourceNodeId, rawSnap.sourceNodeId)).trim();
+    const sourceItemId = String(firstNonEmpty(input.sourceItemId, rawSnap.sourceItemId)).trim();
+    const sourceItemVersionRaw = firstNonEmpty(input.sourceItemVersion, rawSnap.sourceItemVersion);
+    const sourceItemVersion = sourceItemVersionRaw === '' ? '' : String(sourceItemVersionRaw);
+    const multiRaw = firstNonEmpty(input.multiResult, rawSnap.multiResult);
+    const multiResult = multiRaw === true || multiRaw === 'true';
+    const collectRaw = firstNonEmpty(input.collectAllResults, rawSnap.collectAllResults);
+    const collectAllResults = collectRaw === true || collectRaw === 'true' ? true : multiResult;
+    const maxRaw = Number(firstNonEmpty(input.maxResults, rawSnap.maxResults));
+    const maxResults = Math.max(1, Math.min(RESULT_VERSION_LIMIT, Number.isFinite(maxRaw) && maxRaw > 0 ? Math.round(maxRaw) : ((multiResult || collectAllResults) ? RESULT_VERSION_LIMIT : 1)));
+
+    const refs = normalized.refAssetIds.slice();
+    if (sourceAssetId && !refs.includes(sourceAssetId)) {
+      const known = !this.store || typeof this.store.getAsset !== 'function' || this.store.getAsset(sourceAssetId);
+      if (known) refs.unshift(sourceAssetId);
+    }
+    const subjectIds = stringList(Array.isArray(input.subjectIds) ? input.subjectIds : rawSnap.subjectIds);
+    const kind = normalized.kind === 'video' ? 'video' : 'image';
+    const duration = kind === 'video'
+      ? (Number(normalized.duration) || 10)
+      : (Number(input.duration) || 0);
+    const paramsSnapshot = {
+      ...rawSnap,
+      model: normalized.model,
+      kind,
+      ratio: normalized.ratio,
+      quality: normalized.quality,
+      count: isTool ? 1 : normalized.count,
+      duration,
+      transparent: normalized.transparent === true,
+      refAssetIds: refs.slice(),
+      subjectIds: subjectIds.slice(),
+      tool,
+      toolParams: clonePlain(toolParams) || {},
+      sourceAssetId,
+      sourceNodeId,
+      sourceItemId,
+      sourceItemVersion,
+      multiResult,
+      collectAllResults,
+      maxResults,
+    };
+
+    const task = {
+      id,
+      engine: 'native',
+      providerId: '',
+      kind,
+      canvasId: String(input.canvasId || ''),
+      nodeId: String(firstNonEmpty(input.nodeId, input.resultNodeId, input.outputNodeId)),
+      prompt: String(input.prompt || ''),
+      ratio: normalized.ratio,
+      quality: normalized.quality,
+      model: normalized.model,
+      modelId: normalized.model,
+      modelLabel: normalized.modelLabel || '',
+      count: 1,
+      requestedCount: isTool ? 1 : normalized.count,
+      duration,
+      transparent: normalized.transparent === true,
+      refAssetIds: refs,
+      subjectIds,
+      tool,
+      toolParams: clonePlain(toolParams) || {},
+      sourceAssetId,
+      sourceNodeId,
+      sourceItemId,
+      sourceItemVersion,
+      multiResult,
+      collectAllResults,
+      maxResults,
+      paramsSnapshot,
+      title: String(input.title || ''),
+      x: Number.isFinite(Number(input.x)) ? Number(input.x) : 0,
+      y: Number.isFinite(Number(input.y)) ? Number(input.y) : 0,
+      width: Number(input.width) || 0,
+      height: Number(input.height) || 0,
+      confirmed: true,
+      status: 'queued',
+      message: '排队中',
+      progress: 0,
+      progressText: '排队中',
+      assets: [],
+      errors: [],
+      skippedDuplicates: 0,
+      batchId: meta.batchId || '',
+      batchIndex: meta.index || 0,
+      batchSize: meta.total || 1,
+      createdAt: Date.now(),
+      startedAt: 0,
+      finishedAt: 0,
+      error: '',
+      cancelled: false,
+      settled: false,
+      finalized: false,
+    };
+    task.points = pointsFor(task, config.pricing);
+    task.pointsEstimated = true;
+    this.tasks.set(id, task);
+    this.trim();
+    const lane = this.lanes[kind];
+    const ahead = lane.queue.length + lane.running;
+    task.message = kind === 'video'
+      ? `排队中（视频任务单车道，前面还有 ${Math.max(0, ahead - 1)} 个）`
+      : `排队中（前面还有 ${Math.max(0, ahead - 1)} 个）`;
+    task.progressText = task.message;
+    tasksafeLaneAdd(this, lane, task);
     return task;
   }
 
@@ -143,17 +376,30 @@ class TaskManager {
       .map((task) => this.publicView(task));
   }
 
+  /** 最近任务列表（新的在前），可按画布筛选，供任务面板展示。 */
+  recent({ canvasId = '', limit = 40 } = {}) {
+    const target = String(canvasId || '');
+    const max = Math.max(1, Math.min(200, Number(limit) || 40));
+    return [...this.tasks.values()]
+      .filter((task) => !target || task.canvasId === target)
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .slice(0, max)
+      .map((task) => this.publicView(task));
+  }
+
   publicView(task) {
     return {
       id: task.id,
-      engine: task.engine || 'gateway',
+      engine: task.engine || 'native',
+      provider: task.providerId || '',
       kind: task.kind,
       nodeId: task.nodeId,
       canvasId: task.canvasId,
       status: task.status,
       message: task.message,
+      progressText: task.progressText || task.message || '',
       error: task.error,
-      assets: task.assets,
+      assets: (task.assets || []).map((asset) => ({ ...asset })),
       builtinItemId: task.builtinItemId || '',
       createdAt: task.createdAt,
       startedAt: task.startedAt,
@@ -162,6 +408,11 @@ class TaskManager {
       sessionSid: task.sessionSid || '',
       points: task.points || 0,
       pointsEstimated: Boolean(task.pointsEstimated),
+      tool: task.tool || '',
+      model: task.model || '',
+      batchId: task.batchId || '',
+      batchIndex: task.batchIndex || 0,
+      batchSize: task.batchSize || 1,
     };
   }
 
@@ -176,14 +427,20 @@ class TaskManager {
     return false;
   }
 
+  isTerminal(task) {
+    return Boolean(task && (task.finalized || ['done', 'error', 'cancelled'].includes(task.status)));
+  }
+
   cancel(id) {
     const task = this.get(id);
     if (!task) return false;
-    if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') return false;
+    if (this.isTerminal(task)) return false;
     task.cancelled = true;
     task.status = 'cancelled';
     task.message = '已取消（豆包那边的生成不会因此停止）';
+    task.progressText = task.message;
     task.finishedAt = Date.now();
+    task.finalized = true;
     this.settle(task, 'cancelled');
     return true;
   }
@@ -200,7 +457,7 @@ class TaskManager {
       action: 'generate',
       canvasId: task.canvasId,
       nodeId: task.nodeId,
-      model: task.model || '（默认）',
+      model: task.providerId ? `${task.providerId}:${task.model}` : (task.model || '（默认）'),
       quality: task.quality || '',
       duration: task.duration || 0,
       count: task.count || 0,
@@ -214,127 +471,410 @@ class TaskManager {
     });
   }
 
+  runTask(task) {
+    if (task.engine === 'native') return this.runNative(task);
+    if (task.engine === 'cli') return this.runCli(task);
+    if (task.engine === 'provider') return this.runProvider(task);
+    return this.runNative(task);
+  }
+
+  /** 交给原生桥的提交参数：工具字段、归属字段与生成参数一起原样带过去。 */
+  buildSubmitOptions(task) {
+    const options = {
+      confirmed: true,
+      kind: task.kind,
+      modelId: task.modelId || task.model,
+      prompt: task.prompt,
+      ratio: task.ratio,
+      quality: task.quality,
+      duration: task.duration,
+      transparent: task.transparent === true,
+      refAssetIds: (task.refAssetIds || []).slice(),
+      tool: task.tool || '',
+      toolParams: clonePlain(task.toolParams || {}) || {},
+      sourceAssetId: task.sourceAssetId || '',
+      sourceNodeId: task.sourceNodeId || '',
+      sourceItemId: task.sourceItemId || '',
+      sourceItemVersion: task.sourceItemVersion || '',
+      multiResult: Boolean(task.multiResult),
+      collectAllResults: Boolean(task.collectAllResults),
+      maxResults: Number(task.maxResults) || 1,
+      title: task.title || '',
+      x: task.x,
+      y: task.y,
+    };
+    if (Number(task.width) > 0) options.width = Number(task.width);
+    if (Number(task.height) > 0) options.height = Number(task.height);
+    return options;
+  }
+
   /**
-   * 内置画布执行器：本地前台点确认后，真正在内置画布里提交并等结果。
-   * 与旧 run() 的区别：不走网关、不走 actMedia，全部动作都落在内置画布的 UI 上。
+   * 原生执行：提交一次（严格带 confirmed:true）→ 等结果 → 全部下载落库 → 合并回写节点版本。
+   * 失败只按原样收尾，不切旧桥、不重试扣费、不重启豆包。
    */
-  async runBuiltin(task) {
-    if (task.cancelled) return;
+  async runNative(task) {
+    if (this.isTerminal(task)) return;
     task.status = 'running';
-    task.startedAt = Date.now();
-    const cfg = this.store.getConfig() || {};
-    const conversationId = String(task.conversationId || cfg.conversationId || '');
-    const conversationTitle = String(task.conversationTitle || cfg.conversationTitle || '豆包无限画布项目交接');
-    const port = Number(cfg.doubaoworkPort) || 9333;
-    if (!conversationId) throw new Error('内置画布缺少 conversationId：请在本地生成面板里填写目标会话');
-    let itemId = task.builtinItemId;
+    task.startedAt = task.startedAt || Date.now();
+    task.progress = 0;
+    task.message = task.tool ? '正在准备素材，马上开始处理…' : '正在准备参考图…';
+    task.progressText = task.message;
+
+    if (task.confirmed !== true) {
+      const error = new Error('还没有确认，所以没提交生成');
+      error.code = 'NEED_CONFIRM';
+      this.fail(task, error);
+      await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+      return;
+    }
+
+    await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+    if (task.cancelled) return;
+
     try {
-      builtin.setActiveConversation(conversationId);
-      task.message = '连接内置画布…';
-      await builtin.ensureBuiltinCanvas({
-        canvasId: task.canvasId,
-        conversationId,
-        title: conversationTitle,
-        // 画布没开就自己去找：按对话标题把画布产物点出来。用户不用再去豆包里
-        // 手动点「更多技能 → 打开画布」，点了生成就能往下走。
-        autoOpen: true,
-      }, port);
+      const bridge = this.getNative();
+      const submitResult = await bridge.submit(this.buildSubmitOptions(task));
       if (task.cancelled) return;
-
-      if (!itemId) {
-        task.message = task.kind === 'video' ? '在内置画布创建视频节点…' : '在内置画布创建图片节点…';
-        const created = await builtin.createBuiltinGenerationNode(task.kind, port);
-        itemId = (created.created && created.created[0] && created.created[0].id) || '';
-        if (!itemId) {
-          // 按钮点了、8 秒里一个节点都没多出来：多半是豆包那边画布根本没就绪。
-          // 别只说"没返回 id"——没人看得懂，也找不到该点哪。
-          const bad = new Error('豆包画布没建出新节点：先在豆包客户端把画布打开、能手动点出一个生成节点，再回来点生成。');
-          bad.code = 'canvas-no-new-node';
-          throw bad;
-        }
-        task.builtinItemId = itemId;
-      }
-      if (task.cancelled) return;
-
-      task.message = '写入提示词并同步参数…';
-      await builtin.fillBuiltinPromptForItem(itemId, task.prompt, port);
-      const configured = await builtin.configureBuiltinGeneration(itemId, {
+      const itemId = String((submitResult && (submitResult.itemId || submitResult.inputItemId)) || '');
+      task.nativeRequestId = String((submitResult && submitResult.requestId) || '');
+      task.nativeItemId = itemId;
+      if (itemId) task.builtinItemId = itemId;
+      task.message = task.kind === 'video' ? '豆包正在生成视频，可以先忙别的…' : '豆包正在出图，稍等一下…';
+      task.progressText = task.message;
+      const timeoutMs = task.kind === 'video'
+        ? 25 * 60 * 1000
+        : (task.tool ? 10 * 60 * 1000 : 8 * 60 * 1000);
+      const result = await bridge.waitResult(submitResult, {
         kind: task.kind,
-        model: task.model,
-        ratio: task.ratio,
+        tool: task.tool || '',
         duration: task.duration,
-        quality: task.quality,
-      }, port);
-      task.builtinLabel = configured && configured.model || '';
-      if (task.cancelled) return;
-
-      // 提交前的基线：只认新出现的媒体，避免把内置画布上旧结果当成这次结果。
-      const before = await builtin.readBuiltinGeneration(itemId, port);
-      const baseline = new Set((before.node.media || []).map((entry) => entry.src).filter(Boolean));
-
-      task.message = task.kind === 'video' ? '提交到内置画布，等待视频…' : '提交到内置画布，等待图片…';
-      const clicked = await builtin.startBuiltinGeneration(itemId, port);
-      task.submittedAt = Date.now();
-      this.log(`[task] ${task.id} 内置提交 item=${itemId} send=${JSON.stringify(clicked)}`);
-
-      const waited = await builtin.waitBuiltinGeneration(itemId, {
-        port,
-        timeoutMs: task.kind === 'video' ? 600000 : 240000,
-        intervalMs: 5000,
-        baseline,
+        ratio: task.ratio,
+        multiResult: Boolean(task.multiResult || task.collectAllResults || (task.paramsSnapshot && task.paramsSnapshot.multiResult)),
+        timeoutMs,
+        onProgress: (percent, text) => this.handleNativeProgress(task, percent, text),
+        isCancelled: () => task.cancelled === true,
       });
       if (task.cancelled) return;
-      const node = waited.node || {};
-      let media = (node.media || []).filter((entry) => entry && entry.src && !baseline.has(entry.src));
-      if (!media.length) {
-        const state = String(node.generationState || '').toLowerCase();
-        throw new Error(`内置画布没有回传媒体（状态：${state || '未知'}）`);
-      }
-
-      task.status = 'downloading';
-      task.message = `从内置画布取回结果（${media.length} 个）…`;
-      const assets = [];
-      for (const entry of media.slice(0, task.kind === 'image' ? 4 : 1)) {
-        if (task.cancelled) return;
-        try {
-          const downloaded = await builtin.downloadBuiltinMedia(entry.src, port);
-          const asset = await this.store.saveMedia(downloaded.buffer, {
-            mime: downloaded.mime || (task.kind === 'video' ? 'video/mp4' : 'image/png'),
-            kind: task.kind,
-            url: entry.src,
-            w: Number(entry.width) || 0,
-            h: Number(entry.height) || 0,
-            duration: Number(entry.duration) || 0,
-            source: 'builtin',
-          });
-          if (!assets.some((item) => item.id === asset.id)) {
-            assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
-          }
-        } catch (error) {
-          this.log(`[task] ${task.id} 内置媒体下载失败（${entry.src}）：${error.message}`);
-        }
-      }
-      if (!assets.length) throw new Error('内置画布结果下载失败，没有可落库的媒体');
-      task.assets = assets;
-      task.status = 'done';
-      task.message = task.kind === 'video'
-        ? `完成，内置画布生成 ${assets.length} 个视频`
-        : `完成，内置画布生成 ${assets.length} 张图片`;
-      task.finishedAt = Date.now();
-      this.settle(task, 'done');
-      await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
-      this.log(`[task] ${task.id} 内置完成：${task.message}`);
+      await this.completeNative(task, result);
     } catch (error) {
       if (task.cancelled) return;
+      if (this.isTerminal(task)) return;
       this.fail(task, error);
       await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
     }
   }
 
-  runTask(task) {
-    if (task.engine === 'builtin') return this.runBuiltin(task);
-    if (task.engine === 'cli') return this.runCli(task);
-    return this.run(task);
+  /** 进度只往前走；任务已经结束或收到迟到的进度通知都不再改状态、不再回写。 */
+  handleNativeProgress(task, percent, text) {
+    if (!task || this.isTerminal(task)) return;
+    const value = Number(percent);
+    if (Number.isFinite(value)) task.progress = Math.max(task.progress || 0, Math.min(95, Math.round(value)));
+    if (text) {
+      task.message = String(text);
+      task.progressText = String(text);
+    }
+    const now = Date.now();
+    if (!task.lastProgressPersistAt || now - task.lastProgressPersistAt >= 1500) {
+      task.lastProgressPersistAt = now;
+      this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+    }
+  }
+
+  /**
+   * 把桥返回的全部有效下载逐个落库。同一稳定标识（结果编号 / 地址 / 视频标识 / 内容指纹）只收一次；
+   * 某一个下载失败不影响其它下载，全部失败才算整单失败。
+   */
+  async collectNativeDownloads(task, result) {
+    const downloads = Array.isArray(result && result.downloads) ? result.downloads : [];
+    const limit = Math.max(1, Math.min(RESULT_VERSION_LIMIT, Number(task.maxResults) || 1));
+    const assets = [];
+    const errors = [];
+    const seenKeys = new Set();
+    const seenAssetIds = new Set();
+    let skippedDuplicates = 0;
+    let ignored = 0;
+
+    for (let index = 0; index < downloads.length; index += 1) {
+      if (task.cancelled) break;
+      const item = downloads[index];
+      if (!item || typeof item !== 'object') { ignored += 1; continue; }
+      const rawUrl = typeof item.url === 'string' ? item.url.trim() : '';
+      const hasUrl = /^https?:\/\//i.test(rawUrl);
+      const hasBuffer = Buffer.isBuffer(item.buffer) && item.buffer.length > 0;
+      const filePath = typeof item.file === 'string' && item.file.trim() ? item.file.trim() : '';
+      if (!hasUrl && !hasBuffer && !filePath) { ignored += 1; continue; }
+
+      const stableKey = stableDownloadKey(item, rawUrl, filePath);
+      if (stableKey && seenKeys.has(stableKey)) { skippedDuplicates += 1; continue; }
+      if (assets.length >= limit) { ignored += 1; continue; }
+
+      try {
+        let buffer = null;
+        let mime = String(item.mime || '');
+        if (hasBuffer) {
+          buffer = item.buffer;
+        } else if (filePath) {
+          buffer = await fsp.readFile(filePath);
+        } else {
+          const got = await downloadBuffer(rawUrl);
+          buffer = got.buffer;
+          mime = mime || got.mime;
+        }
+        if (!buffer || !buffer.length) { errors.push('下载到的内容是空的'); continue; }
+        if (!stableKey) {
+          const contentKey = 'sha:' + crypto.createHash('sha256').update(buffer).digest('hex');
+          if (seenKeys.has(contentKey)) { skippedDuplicates += 1; continue; }
+          seenKeys.add(contentKey);
+        } else {
+          seenKeys.add(stableKey);
+        }
+        const kind = item.kind === 'video' ? 'video' : (item.kind === 'image' ? 'image' : task.kind);
+        const size = probeSize(buffer);
+        const width = Number(item.width || item.w) || size.w || 0;
+        const height = Number(item.height || item.h) || size.h || 0;
+        const duration = Number(item.duration) || (kind === 'video' ? (Number(task.duration) || 0) : 0);
+        const saved = await this.saveMediaSafe(buffer, {
+          mime: mime || (kind === 'video' ? 'video/mp4' : 'image/png'),
+          kind,
+          url: hasUrl ? rawUrl : '',
+          name: String(item.name || ''),
+          w: width,
+          h: height,
+          duration,
+          source: 'native',
+        });
+        if (!saved || !saved.id) { errors.push('结果没能存进本地素材库'); continue; }
+        if (seenAssetIds.has(saved.id)) { skippedDuplicates += 1; continue; }
+        seenAssetIds.add(saved.id);
+        const ref = {
+          id: saved.id,
+          kind: saved.kind,
+          w: Number(saved.w) || width,
+          h: Number(saved.h) || height,
+          duration: Number(saved.duration) || duration,
+        };
+        if (saved.coverId) ref.coverId = saved.coverId;
+        assets.push(ref);
+      } catch (error) {
+        errors.push(String((error && error.message) || error || '下载失败'));
+        this.log(`[task] ${task.id} 原生结果落库失败（第 ${index + 1} 项）：${(error && error.message) || error}`);
+      }
+    }
+    return { assets, errors, skippedDuplicates, ignored };
+  }
+
+  /** 原生任务完成收尾：只在第一次完成时生效，重复的完成通知直接忽略。 */
+  async completeNative(task, result) {
+    if (!task || this.isTerminal(task)) return false;
+    task.status = 'downloading';
+    task.progress = Math.max(task.progress || 0, 96);
+    task.message = task.kind === 'video' ? '快好了，正在把成片收进本地画布…' : '快好了，正在把图片收进本地画布…';
+    task.progressText = task.message;
+
+    const collected = await this.collectNativeDownloads(task, result);
+    if (task.cancelled || this.isTerminal(task)) return false;
+    if (!collected.assets.length) {
+      const reason = collected.errors[0] || '豆包那边没返回可用的成品，稍后再试一次';
+      throw new Error(reason);
+    }
+    task.assets = collected.assets.slice(0, RESULT_VERSION_LIMIT);
+    task.errors = collected.errors.slice();
+    task.skippedDuplicates = collected.skippedDuplicates || 0;
+    task.status = 'done';
+    task.progress = 100;
+    task.error = '';
+    task.message = task.kind === 'video' ? '已出片，已收进节点版本' : '已出图，已收进节点版本';
+    task.progressText = task.message;
+    task.notice = String((result && result.message) || '');
+    task.finishedAt = Date.now();
+    task.finalized = true;
+    this.settle(task, 'done');
+    await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+    this.log(`[task] ${task.id} 原生完成：${task.message}（${task.assets.length} 个结果）`);
+    return true;
+  }
+
+  /**
+   * 把任务结果合并回写画布节点。同一张画布上的回写按 canvasId 串行排队，避免并发读旧数据互相覆盖；
+   * 新素材放最前面、按素材编号去重、最多留 24 个版本，并把当前版本切到这次的新素材；旧版本一张都不删。
+   */
+  persistCanvas(task) {
+    if (!task || !task.canvasId || !task.nodeId) return Promise.resolve();
+    const key = String(task.canvasId);
+    const previous = this.persistQueues.get(key) || Promise.resolve();
+    const job = previous.catch(() => {}).then(() => this.applyPersistCanvas(task));
+    this.persistQueues.set(key, job);
+    job.then(() => {
+      if (this.persistQueues.get(key) === job) this.persistQueues.delete(key);
+    }, () => {
+      if (this.persistQueues.get(key) === job) this.persistQueues.delete(key);
+    });
+    return job;
+  }
+
+  async applyPersistCanvas(task) {
+    const canvas = await this.store.readCanvas(task.canvasId);
+    if (!canvas) return;
+    const node = (canvas.nodes || []).find((item) => item.id === task.nodeId);
+    if (!node) return;
+
+    if (task.status === 'cancelled') return;
+
+    const decorate = (ref) => {
+      const clean = {
+        id: String(ref.id || ''),
+        kind: ref.kind === 'video' || ref.kind === 'audio' ? ref.kind : 'image',
+        w: Number(ref.w) || 0,
+        h: Number(ref.h) || 0,
+        duration: Number(ref.duration) || 0,
+      };
+      let coverId = String(ref.coverId || '');
+      if (!coverId && clean.id && this.store && typeof this.store.getAsset === 'function') {
+        const full = this.store.getAsset(clean.id);
+        if (full && full.coverId) coverId = String(full.coverId);
+      }
+      if (coverId) clean.coverId = coverId;
+      return clean;
+    };
+
+    if (task.status === 'done') {
+      const incoming = (task.assets || []).map(decorate).filter((asset) => asset.id);
+      const existing = Array.isArray(node.assets) ? node.assets.map(decorate).filter((asset) => asset.id) : [];
+      const merged = [];
+      const seen = new Set();
+      for (const asset of [...incoming, ...existing]) {
+        if (seen.has(asset.id)) continue;
+        seen.add(asset.id);
+        merged.push(asset);
+        if (merged.length >= RESULT_VERSION_LIMIT) break;
+      }
+      if (incoming.length) {
+        node.assets = merged;
+        node.activeAssetId = incoming[0].id;
+        if (task.paramsSnapshot && task.paramsSnapshot.ratio) {
+          node.ratio = String(task.paramsSnapshot.ratio).slice(0, 12);
+        }
+        if (typeof this.store.decorateAssets === 'function') this.store.decorateAssets(node.assets);
+      }
+      node.status = 'done';
+      node.statusText = task.message || (task.kind === 'video' ? '已出片，已收进节点版本' : '已出图，已收进节点版本');
+    } else if (task.status === 'error') {
+      node.status = 'error';
+      node.statusText = task.error || task.message || '这次没成，换个提示词或稍后再试';
+    } else if (['queued', 'running', 'downloading'].includes(task.status)) {
+      node.status = task.status === 'queued' ? 'queued' : 'running';
+      node.statusText = task.message || '排队准备中…';
+    } else {
+      return;
+    }
+
+    if (task.builtinItemId || task.nativeItemId) {
+      node.builtinItemId = String(task.builtinItemId || task.nativeItemId || '').slice(0, 80);
+    }
+    node.updatedAt = Date.now();
+    await this.store.saveCanvas(task.canvasId, canvas);
+  }
+
+  /**
+   * 外部渠道引擎：按 model 前缀找到 config.providers 里的那条渠道，
+   * 用 OpenAI 兼容接口出图/出片，回来照样落素材库、回写节点。
+   * 不占豆包原生通道，也不碰客户端界面。
+   */
+  async runProvider(task) {
+    if (task.cancelled) return;
+    task.status = 'running';
+    task.startedAt = Date.now();
+    task.progress = 0;
+    let outputs = [];
+    try {
+      const config = this.store.getConfig() || {};
+      let adapter;
+      let label = '外部渠道';
+      if (task.providerId === 'jimeng-cli') {
+        label = '即梦官方积分';
+        adapter = new DreaminaCliProvider({ dataDir: this.store.dataDir, config });
+      } else {
+        const provider = listProviders(config).find((item) => item.id === task.providerId);
+        if (!provider) throw new Error(`外部渠道「${task.providerId}」不在配置里了，重新配一下再试`);
+        label = provider.label;
+        adapter = new ExternalProvider(provider);
+      }
+      const refFiles = this.resolveRefFiles(task);
+      const kindText = task.kind === 'video' ? '视频' : '图片';
+      task.message = task.providerId === 'jimeng-cli' ? `即梦积分正在生成${kindText}…` : `外部渠道「${label}」正在生成${kindText}…`;
+      task.progress = 20;
+      const onProgress = (text) => { if (!task.cancelled) task.message = text; };
+      if (process.env.HERONBO_NATIVE_MOCK === '1') {
+        const mockLabel = task.providerId === 'jimeng-cli' ? '即梦积分通道' : label;
+        for (let step = 1; step <= 8; step++) {
+          if (task.cancelled) return outputs;
+          task.progress = Math.min(80, 20 + step * 8);
+          task.message = mockLabel + '演示生成中… ' + task.progress + '%';
+          await new Promise((r) => setTimeout(r, 220));
+        }
+        const bridge = this.nativeBridge || getNativeBridge(this.store);
+        const countN = task.kind === 'image' ? Math.max(1, Math.min(4, Number(task.count) || 1)) : 1;
+        const pngBuf = bridge._makeMockPng(task.ratio || (task.kind === 'video' ? '9:16' : '1:1'));
+        outputs = Array.from({ length: countN }, () => ({ b64: pngBuf.toString('base64'), mime: 'image/png' }));
+        task.message = '演示出片完成，正在放进卡片…';
+      } else {
+        outputs = task.kind === 'video'
+          ? await adapter.generateVideo({ model: task.model, prompt: task.prompt, ratio: task.ratio, quality: task.quality, duration: task.duration, refFiles, onProgress })
+          : await adapter.generateImage({ model: task.model, prompt: task.prompt, ratio: task.ratio, quality: task.quality, count: task.count, refFiles, onProgress });
+      }
+      if (task.cancelled) return;
+      if (!outputs.length) throw new Error(`外部渠道「${label}」没返回可用的成品`);
+
+      task.status = 'downloading';
+      task.message = `渠道返回 ${outputs.length} 个结果，正在取回…`;
+      task.progress = 60;
+      const assets = [];
+      for (const item of outputs) {
+        if (task.cancelled) return;
+        try {
+          let buffer;
+          let mime = item.mime || '';
+          if (item.file) {
+            buffer = await fs.promises.readFile(item.file);
+          } else if (item.b64) {
+            buffer = Buffer.from(item.b64.replace(/^data:[^;]+;base64,/, ''), 'base64');
+          } else {
+            const got = await downloadBuffer(item.url);
+            buffer = got.buffer;
+            mime = mime || got.mime;
+          }
+          const size = probeSize(buffer);
+          const asset = await this.saveMediaSafe(buffer, {
+            mime,
+            kind: task.kind === 'video' ? 'video' : 'image',
+            url: item.url || '',
+            w: size.w,
+            h: size.h,
+            source: 'generated',
+          });
+          assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
+        } catch (error) {
+          this.log(`[task] ${task.id} 渠道成品入库失败：${error.message}`);
+        }
+      }
+      if (!assets.length) throw new Error('渠道返回了结果，但一个都没取回来');
+
+      task.assets = assets;
+      task.status = 'done';
+      task.progress = 100;
+      task.message = `完成，外部渠道生成 ${assets.length} 个${kindText}`;
+      task.finishedAt = Date.now();
+      task.finalized = true;
+      this.settle(task, 'done');
+      await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
+      this.log(`[task] ${task.id} 外部渠道完成：${task.message}`);
+    } catch (error) {
+      if (task.cancelled) return;
+      this.fail(task, error);
+      await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+    } finally {
+      cleanupOutputs(outputs);
+    }
   }
 
   /** 把画布节点上的参考素材 id 换成 CLI 能直接读的本机文件路径。 */
@@ -345,7 +885,6 @@ class TaskManager {
       try {
         const asset = this.store.getAsset(id);
         if (!asset) continue;
-        // 素材库实际文件名是 id 前 32 位，而 index.json 的 file 字段记的是完整 id，两个都要试。
         const ext = path.extname(asset.file || '') || '.png';
         const candidates = [
           path.join(mediaDir, String(id).slice(0, 32) + ext),
@@ -360,23 +899,21 @@ class TaskManager {
   }
 
   /**
-   * CLI 引擎：开一个豆包终端 agent 干活，拿回短链再下载落库。
-   * 不依赖客户端、不占 9333；失败就是失败，不拖累队列。
-   */
-  /**
    * 命令行会一步步报状态。收到哪一步就把进度条推到对应位置——
    * 这些是它真跑到的阶段，不是拿时间猜的。
    */
   readCliStage(task, stage, detail) {
     const pct = { init: 8, writing: 30, tool: 55, result: 88 }[stage];
-    if (!pct || pct <= (task.progress || 0)) return;   // 只往前走，别来回跳
+    if (!pct || pct <= (task.progress || 0)) return;
     task.progress = pct;
     if (stage === 'init') task.message = '已连上豆包，开始干活…';
     else if (stage === 'writing') task.message = '豆包在构思画面…';
     else if (stage === 'tool') task.message = '豆包在调工具出图…';
     else task.message = '出结果了，正在取回…';
+    task.progressText = task.message;
   }
 
+  /** 命令行引擎：显式指定 engine:'cli' 时才走，开一个豆包终端 agent 干活，拿回短链再下载落库。 */
   async runCli(task) {
     if (task.cancelled) return;
     task.status = 'running';
@@ -389,8 +926,8 @@ class TaskManager {
     try {
       const refFiles = this.resolveRefFiles(task);
       task.message = task.kind === 'video'
-        ? '豆包 CLI 正在生成视频（通常 1~5 分钟）…'
-        : '豆包 CLI 正在生成图片（通常 30 秒~2 分钟）…';
+        ? '豆包积分通道正在生成视频（通常 1~5 分钟）…'
+        : '豆包积分通道正在生成图片（通常 30 秒~2 分钟）…';
 
       const prompt = cliBridge.buildPrompt(task, refFiles);
       this.diag(`[task] ${task.id} CLI prompt:\n${prompt}`);
@@ -409,18 +946,18 @@ class TaskManager {
 
       if (!result.ok) {
         const reasonText = {
-          cli_not_found: '找不到 doubao 命令行，请确认已安装豆包 CLI',
-          timeout: `豆包 CLI 超时（${Math.round(timeoutMs / 1000)} 秒）`,
-          no_url: '豆包 CLI 跑完了，但没输出结果链接',
-          exit_nonzero: `豆包 CLI 退出码 ${result.code}`,
-          spawn_failed: '豆包 CLI 启动失败',
-          child_error: '豆包 CLI 进程异常',
+          cli_not_found: '没找到豆包积分通道工具，请确认已安装好',
+          timeout: `豆包积分通道超时（${Math.round(timeoutMs / 1000)} 秒）`,
+          no_url: '豆包积分通道跑完了，但没拿到结果链接',
+          exit_nonzero: `豆包积分通道返回异常（代码 ${result.code}）`,
+          spawn_failed: '豆包积分通道启动失败',
+          child_error: '豆包积分通道运行异常',
         }[result.reason] || `豆包 CLI 失败（${result.reason || '未知'}）`;
         throw new Error(reasonText);
       }
 
       task.status = 'downloading';
-      task.message = `CLI 返回 ${result.urls.length} 个结果，正在下载…`;
+      task.message = `已生成 ${result.urls.length} 个结果，正在下载…`;
 
       const assets = [];
       for (const url of result.urls) {
@@ -428,7 +965,7 @@ class TaskManager {
         try {
           const downloaded = await cliBridge.downloadUrl(url);
           const size = probeSize(downloaded.buffer);
-          const asset = await this.store.saveMedia(downloaded.buffer, {
+          const asset = await this.saveMediaSafe(downloaded.buffer, {
             mime: downloaded.mime || '',
             kind: task.kind === 'video' ? 'video' : 'image',
             url,
@@ -442,14 +979,13 @@ class TaskManager {
         }
       }
 
-      // 链接被 CDN 限流、或者它压根没贴链接时，成品就在工作目录里，直接收下。
       if (!assets.length && Array.isArray(result.files) && result.files.length) {
-        task.message = '命令行把成品放在本地，正在收下…';
+        task.message = '成品已下载到本地，正在收下…';
         for (const file of result.files) {
           try {
             const buffer = await fsp.readFile(file.path);
             const size = probeSize(buffer);
-            const asset = await this.store.saveMedia(buffer, {
+            const asset = await this.saveMediaSafe(buffer, {
               mime: '',
               kind: task.kind === 'video' ? 'video' : 'image',
               url: '',
@@ -471,6 +1007,7 @@ class TaskManager {
       task.progress = 100;
       task.message = `完成，CLI 生成 ${assets.length} 个${kindText}`;
       task.finishedAt = Date.now();
+      task.finalized = true;
       this.settle(task, 'done');
       await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
       this.log(`[task] ${task.id} CLI 完成：${task.message}`);
@@ -481,371 +1018,14 @@ class TaskManager {
     }
   }
 
-  async persistCanvas(task) {
-    if (!task.canvasId || !task.nodeId) return;
-    const canvas = await this.store.readCanvas(task.canvasId);
-    if (!canvas) return;
-    const node = (canvas.nodes || []).find((item) => item.id === task.nodeId);
-    if (!node) return;
-    node.status = task.status === 'done' ? 'done' : task.status === 'error' ? 'error' : node.status;
-    node.statusText = task.message || task.error || '';
-    node.builtinItemId = task.builtinItemId || node.builtinItemId || '';
-    node.updatedAt = Date.now();
-    if (task.status === 'done') {
-      node.assets = (task.assets || []).map((asset) => ({ ...asset }));
-    }
-    await this.store.saveCanvas(task.canvasId, canvas);
-  }
-
-  async run(task) {
-    if (task.cancelled) return;
-    task.status = 'running';
-    task.startedAt = Date.now();
-    const gateway = this.getGateway();
-    let baseline = null;
-    let watchPort = 9333;
-    let sessionWatch = null;
-    let sessionBaseMap = null;
-
-    try {
-      const refKey = await this.prepareRef(task, gateway);      if (task.cancelled) return;
-      task.message = task.kind === 'video'
-        ? '豆包正在生成视频（通常 1~5 分钟）…'
-        : '豆包正在生成图片…';
-
-      // 桥接取结果不可靠（豆包有时只在某个标签页渲染），这里并行开一个直连 CDP 的看守：
-      // 谁先拿到结果用谁的，桥接那边超时也不影响出片。
-      let sid = '';
-      try { sid = gateway.sessionSidFor ? gateway.sessionSidFor(task.canvasId) || '' : ''; } catch { /* ignore */ }
-      const port = Number((this.store.getConfig() || {}).doubaoworkPort) || 9333;
-      // 看守不再要求已知会话 id：先拍一张"当前页面已有媒体"的基线，
-      // 之后只认基线里没有的新图。否则第一次生成（会话还没绑定）时看守是关着的，
-      // 桥接又看不见后台标签页，就成了"豆包出图了画布收不到"。
-      let watcher = null;
-      if (gateway.kind === 'doubaowork') {
-        watchPort = port;
-        baseline = await baselineSrcs({ port, sid }).catch(() => new Set());
-        // 基线一个都没读到，说明这会儿页面根本渲染不出来——这时开看守只会把旧图当新图抓，
-        // 宁可不看，让桥自己去等结果（等不到就明确报失败，别假装成功）。
-        if (baseline && baseline.size) {
-          watcher = (async () => {
-          for (let i = 0; i < 70; i += 1) {
-            await new Promise((resolve) => setTimeout(resolve, 5000));
-            if (task.cancelled) return null;
-            const got = await grabLatest({ port, sid, kind: task.kind, exclude: baseline }).catch(() => []);
-            if (got && got.length) return got;
-          }
-          return null;
-          })();
-        }
-        // 会话条数基线：必须在桥发消息之前拍，之后"多出来的那条"才是本轮。
-        sessionBaseMap = await this.sessionBase(gateway, port, task.canvasId).catch(() => null);
-      }
-      const bridge = (async () => (task.kind === 'video'
-        ? gateway.generateVideo({ prompt: task.prompt, ratio: task.ratio, refKey, canvasId: task.canvasId, duration: task.duration, quality: task.quality, model: task.model })
-        : gateway.generateImage({ prompt: task.prompt, ratio: task.ratio, refKey, canvasId: task.canvasId, quality: task.quality, count: task.count, model: task.model })))();
-
-      // 第三路：从提交起就盯会话记录。桥在页面上常常等到七八分钟还看不见图，
-      // 而豆包那边两三分钟就出片了，中间这几分钟干等着最亏。
-      sessionWatch = this.watchSession(task, gateway, port, 10 * 60 * 1000, sessionBaseMap).catch(() => false);
-
-      let payload = null;
-      let grabbed = null;
-      let bridgeError = null;
-      const racers = [
-        bridge.then((data) => ({ from: 'bridge', data }), (error) => ({ from: 'bridge-error', error })),
-      ];
-      if (watcher) racers.push(watcher.then((list) => (list && list.length ? { from: 'grab', list } : new Promise(() => {}))));
-      racers.push(sessionWatch.then((ok) => (ok ? { from: 'session' } : new Promise(() => {}))));
-      const winner = await Promise.race(racers);
-
-      if (winner.from === 'session') {
-        // 会话记录这一路已经连资产和画布节点一起写完了，直接交差。
-        return;
-      }
-      if (winner.from === 'grab') {
-        grabbed = winner.list;
-      } else if (winner.from === 'bridge-error') {
-        bridgeError = winner.error;
-        const late = watcher ? await watcher : null;
-        if (late && late.length) grabbed = late;
-        else if (await sessionWatch) return;
-        else throw bridgeError;
-      } else {
-        payload = winner.data;
-      }
-      let payloadJson = '';
-      try { payloadJson = JSON.stringify(payload); } catch { payloadJson = '<unserializable>'; }
-      this.diag(`[task] ${task.id} bridge 返回 typeof=${typeof payload} json=${String(payloadJson).slice(0, 300)}`);
-      if (task.cancelled) return;
-
-      if (grabbed) {
-        task.status = 'downloading';
-        task.message = `已从豆包页面直接取回（${grabbed.length} 个）…`;
-        // 桥接可能还在傻等，掐掉它，别把后面的生成任务堵在串行队列里。
-        try { if (gateway.abortCurrent) gateway.abortCurrent(); } catch { /* ignore */ }
-        const assets = [];
-        for (const item of grabbed) {
-          const asset = await this.store.saveMedia(item.buffer, {
-            mime: item.mime || '',
-            kind: task.kind,
-            url: item.url || '',
-            w: item.w || 0,
-            h: item.h || 0,
-            duration: item.duration || 0,
-            source: 'collected',
-          });
-          assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
-        }
-        task.assets = assets;
-        task.status = 'done';
-        task.message = `完成，生成 ${assets.length} 个${task.kind === 'video' ? '视频' : '图片'}（直连取回）`;
-        task.finishedAt = Date.now();
-        // 顺手把这次真正落到的会话 id 记下来，下次看守就能直接盯那一页。
-        const chatSid = (grabbed[0] && grabbed[0].chatSid) || sid;
-        task.sessionSid = chatSid;
-        try { if (gateway.rememberSession) gateway.rememberSession(task.canvasId, chatSid); } catch { /* ignore */ }
-        this.settle(task, 'done');
-        // 后端自己把结果写回画布节点：以前只靠前端轮询 applyTask，画布页一关/一卡结果就丢在素材库里。
-        await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
-        this.log(`[task] ${task.id} 完成（直连取回）：${task.message}`);
-        return;
-      }
-
-      const items = Array.isArray(payload.data) ? payload.data : [];
-      if (!items.length) {
-        const shape = payload === null || payload === undefined
-          ? String(payload)
-          : 'keys=' + Object.keys(payload).join(',') + ' data=' + typeof payload.data;
-        this.diag(`[task] ${task.id} 结果为空：payload(${shape}) 来自=${payload === null ? '?' : 'gateway'}`);
-        const hint = payload.message ? String(payload.message) : '网关没有返回任何结果';
-        throw new Error(hint);
-      }
-
-      task.status = 'downloading';
-      task.message = `下载结果（${items.length} 个）…`;
-      const assets = [];
-      for (const item of items) {
-        if (task.cancelled) return;
-        const url = item.url || item.video_url || item.videoUrl || '';
-        if (!url) continue;
-        const downloaded = await gateway.download(url);
-        const kind = task.kind === 'video' ? 'video' : 'image';
-        const asset = await this.store.saveMedia(downloaded.buffer, {
-          mime: downloaded.mime || item.mime || '',
-          kind,
-          url,
-          name: item.name || '',
-          w: Number(item.width) || 0,
-          h: Number(item.height) || 0,
-          duration: Number(item.duration) || 0,
-          source: 'generated',
-        });
-        let record = assets.find((entry) => entry.id === asset.id);
-        if (!record) {
-          record = { id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration };
-          assets.push(record);
-        }
-        // 视频封面也顺手存一份，卡片上先显示封面，点开才加载视频。
-        const coverUrl = item.cover_url || item.coverUrl || '';
-        if (kind === 'video' && coverUrl) {
-          try {
-            const cover = await gateway.download(coverUrl);
-            const coverAsset = await this.store.saveMedia(cover.buffer, {
-              mime: cover.mime,
-              kind: 'image',
-              url: coverUrl,
-              source: 'generated',
-            });
-            record.coverId = coverAsset.id;
-          } catch (error) {
-            this.log('[task] 视频封面下载失败（不影响视频）:', error.message);
-          }
-        }
-      }
-
-      if (!assets.length) throw new Error('结果里没有可下载的媒体地址');
-      task.assets = assets;
-      task.status = 'done';
-      task.message = task.kind === 'video'
-        ? `完成，生成 ${assets.length} 个视频`
-        : `完成，生成 ${assets.length} 张图片`;
-      task.finishedAt = Date.now();
-      try { if (gateway.sessionSidFor) task.sessionSid = gateway.sessionSidFor(task.canvasId) || ''; } catch { /* ignore */ }
-      this.settle(task, 'done');
-      // 同上：后端回写，保证纯 API 调用也能闭环。
-      await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
-      this.log(`[task] ${task.id} 完成：${task.message}`);
-    } catch (error) {
-      if (task.cancelled) return;
-      // 桥接超时/报错时，客户端可能其实已经出片了：按基线再直连抓一次（只认新出现的媒体）。
-      if (baseline) {
-        const late = await grabLatest({ port: watchPort, sid: '', kind: task.kind, exclude: baseline }).catch(() => []);
-        if (late && late.length && !task.cancelled) {
-          const assets = [];
-          for (const item of late) {
-            try {
-              const asset = await this.store.saveMedia(item.buffer, {
-                mime: item.mime || '',
-                kind: task.kind,
-                url: item.url || '',
-                w: item.w || 0,
-                h: item.h || 0,
-                duration: item.duration || 0,
-                source: 'collected',
-              });
-              assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
-            } catch { /* 单个失败跳过 */ }
-          }
-          if (assets.length) {
-            task.assets = assets;
-            task.status = 'done';
-            task.error = '';
-            task.message = `桥接没等到，但客户端已出片，已直接取回 ${assets.length} 个`;
-            task.finishedAt = Date.now();
-            task.sessionSid = (late[0] && late[0].chatSid) || task.sessionSid || '';
-            this.settle(task, 'done');
-            await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
-            this.diag(`[task] ${task.id} 桥接失败后补抓成功：${assets.length} 个`);
-            this.log(`[task] ${task.id} 补抓成功：${task.message}`);
-            return;
-          }
-        }
-      }
-      // 桥报错了但会话看守还在跑：让它先收（豆包那边可能刚好刚出片）。
-      if (sessionWatch && await sessionWatch) return;
-      if (await this.watchSession(task, gateway, watchPort, 300000, sessionBaseMap).catch(() => false)) return;
-      this.fail(task, error);
-      // 失败也要落到节点上，否则画布上永远停在「生成中」。
-      await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
-    }
-  }
-
-  /** 可能是本次任务会话的那几个：画布记着的 + 客户端当前开着的会话页。 */
-  async sessionCandidates(gateway, port, canvasId) {
-    const list = [];
-    let bound = '';
-    try { bound = gateway && gateway.sessionSidFor ? gateway.sessionSidFor(canvasId) || '' : ''; } catch { /* ignore */ }
-    if (bound) list.push(bound);
-    // 画布没记住会话号（上一轮失败时不会记），就从客户端当前开着的会话页里拿：
-    // 桥发消息一定是在某个会话页里发的，页面地址里那串数字就是会话号。
-    if (port) {
-      try {
-        const pages = await listPages(port);
-        for (const page of pages) {
-          const m = String(page.url || '').match(/chat\/(\d{10,})/);
-          if (m && !list.includes(m[1])) list.push(m[1]);
-        }
-      } catch { /* ignore */ }
-    }
-    return list;
-  }
-
-  /** 提交前记下每个会话已经有多少条：之后只有"变多了"才算本轮，免把上一轮的图当成新的。 */
-  async sessionBase(gateway, port, canvasId) {
-    const base = {};
-    const exe = cliBridge.resolveCliExe();
-    if (!exe) return base;
-    for (const sid of await this.sessionCandidates(gateway, port, canvasId)) {
-      const result = await cliBridge.exportRows(exe, sid).catch(() => null);
-      base[sid] = ((result && result.rows) || []).length;
-    }
-    return base;
-  }
-
-  /** 扫一遍会话记录，看这次任务的回复有没有落地。命中返回 {sid, url}。 */
-  async sessionHit(task, gateway, port, base) {
-    if (!gateway || gateway.kind !== 'doubaowork') return null;
-    const exe = cliBridge.resolveCliExe();
-    if (!exe) return null;
-
-    const candidates = await this.sessionCandidates(gateway, port, task.canvasId);
-    if (!candidates.length) return null;
-
-    const needle = String(task.prompt || '').replace(/@\S+/g, '').replace(/\s+/g, '').slice(0, 10);
-    for (const sid of candidates) {
-      const result = await cliBridge.exportRows(exe, sid).catch(() => null);
-      const rows = (result && result.rows) || [];
-      // 提交前就有的那几条不算：本轮一定是在基线之后多出来的。
-      if (base && Number.isFinite(base[sid]) && rows.length <= base[sid]) continue;
-      const last = rows[rows.length - 1];
-      const answer = String((last && last.response) || '');
-      if (!answer) continue;
-      const urls = cliBridge.pickUrls(cliBridge.extractUrls(answer));
-      if (!urls.length) continue;
-      // 认"哪条是本轮"：最后一条的提问里得有这次的字。对不上就是别的会话，跳过。
-      if (needle && !String((last && last.query) || '').replace(/\s+/g, '').includes(needle)) continue;
-      return { sid, url: urls[urls.length - 1] };
-    }
-    return null;
-  }
-
-  /** 把会话里那条结果下载进来、记账、写回节点。成了返回 true。 */
-  async takeSessionHit(task, gateway, hit) {
-    task.status = 'downloading';
-    task.message = '从会话记录取回结果…';
-    // 桥可能还在原地傻等，掐掉它，别把后面的任务堵住。
-    try { if (gateway.abortCurrent) gateway.abortCurrent(); } catch { /* ignore */ }
-    let asset = null;
-    try {
-      const got = await cliBridge.downloadUrl(hit.url);
-      const size = probeSize(got.buffer);
-      asset = await this.store.saveMedia(got.buffer, {
-        mime: got.mime || '',
-        kind: task.kind,
-        url: hit.url,
-        w: size.w,
-        h: size.h,
-        source: 'collected',
-      });
-    } catch (error) {
-      this.log(`[task] ${task.id} 会话里的链接下载失败：${error.message}`);
-      return false;
-    }
-    if (!asset) return false;
-
-    task.assets = [{ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration }];
-    task.status = 'done';
-    task.error = '';
-    task.message = `完成，生成 1 个${task.kind === 'video' ? '视频' : '图片'}（会话记录取回）`;
-    task.finishedAt = Date.now();
-    task.sessionSid = hit.sid;
-    try { if (gateway.rememberSession) gateway.rememberSession(task.canvasId, hit.sid); } catch { /* ignore */ }
-    this.settle(task, 'done');
-    await this.persistCanvas(task).catch((error) => this.log(`[task] ${task.id} 本地节点回写失败：${error.message}`));
-    this.log(`[task] ${task.id} 会话取回成功：${hit.sid} ${hit.url}`);
-    return true;
-  }
-
-  /**
-   * 从提交那一刻起就一直盯着会话记录：豆包一出片就拿回来，不等桥。
-   * 每 20 秒问一次（导出一次两秒上下，不花点数），最多盯 deadlineMs 那么久。
-   */
-  async watchSession(task, gateway, port, deadlineMs, base) {
-    if (!gateway || gateway.kind !== 'doubaowork') return false;
-    if (!cliBridge.resolveCliExe()) return false;
-    const startedAt = Date.now();
-    let saidOnce = false;
-    while (Date.now() - startedAt < deadlineMs) {
-      await new Promise((resolve) => setTimeout(resolve, 20000));
-      if (task.cancelled) return false;
-      if (task.status === 'done' || task.status === 'error') return false;   // 别人先收了，别抢
-      let hit = null;
-      try { hit = await this.sessionHit(task, gateway, port, base); } catch { hit = null; }
-      if (!hit) {
-        if (!saidOnce) { saidOnce = true; task.message = '页面里还没看到结果，盯着会话记录…'; }
-        continue;
-      }
-      if (await this.takeSessionHit(task, gateway, hit)) return true;
-    }
-    return false;
-  }
-
   fail(task, error) {
+    if (!task || this.isTerminal(task)) return;
     task.status = 'error';
-    task.error = friendlyError(error);
+    task.error = task.engine === 'native' ? nativeErrorText(error) : friendlyError(error);
     task.message = task.error;
+    task.progressText = task.error;
     task.finishedAt = Date.now();
+    task.finalized = true;
     this.settle(task, 'error');
     this.diag(`[task] ${task.id} 失败：${(error && error.stack) || error}`);
     this.log(`[task] ${task.id} 失败：${task.error}`);
@@ -862,62 +1042,6 @@ class TaskManager {
     } catch { /* 日志失败不影响任务 */ }
   }
 
-  async prepareRef(task, gateway) {
-    // 参考素材可来自多条上游连线：每条连线取它的一张。
-    // 按类型分别限流（图片 6 / 视频 1 / 音频 1），这样主体挂满 6 张形象时音色也不会被挤掉
-    // —— 桥那边 --video/--audio 本来也只能各带一条。
-    const refs = [];
-    const seen = new Set();
-    let images = 0;
-    let videos = 0;
-    let audios = 0;
-    for (const id of task.refAssetIds) {
-      const asset = this.store.getAsset(id);
-      if (!asset || !['image', 'video', 'audio'].includes(asset.kind) || seen.has(asset.id)) continue;
-      // 图片任务只吃图片参考：视频/音频既送不进桥，复制到 refs 也是白占地方。
-      if (task.kind !== 'video' && asset.kind !== 'image') continue;
-      if (asset.kind === 'image') {
-        if (images >= 6) continue;
-        images += 1;
-      } else if (asset.kind === 'video') {
-        if (videos >= 1) continue;
-        videos += 1;
-      } else {
-        if (audios >= 1) continue;
-        audios += 1;
-      }
-      seen.add(asset.id);
-      refs.push(asset);
-    }
-    if (!refs.length) return [];
-    task.message = `准备参考素材（${refs.length} 个）…`;
-    const prepared = [];
-    for (const asset of refs) {
-      const file = this.store.assetPath(asset);
-      const stat = await fsp.stat(file).catch(() => null);
-      if (!stat || stat.size < 128) {
-        throw new Error(`参考素材「${asset.name || asset.id.slice(0, 8)}」的本地文件无效（${stat ? stat.size + ' 字节' : '不存在'}），请重新上传这张素材后再生成。`);
-      }
-      if (gateway.kind === 'doubaowork') {
-        // 豆包工作客户端：把素材复制成带语义名字的文件，让豆包直接按路径读。
-        const preparedPath = await gateway.prepareRefFile(file, asset.name, task.canvasId, asset.kind);
-        prepared.push({ path: preparedPath, kind: asset.kind });
-      } else {
-        // 外部网关模式只支持图片参考：视频 / 音频素材跳过。
-        if (asset.kind !== 'image') continue;
-        if (asset.gatewayKey) { prepared.push({ path: asset.gatewayKey, kind: 'image' }); continue; }
-        const buffer = await fsp.readFile(this.store.assetPath(asset));
-        const rawName = asset.name || `${asset.id}.png`;
-        const filename = /\.[a-z0-9]{2,5}$/i.test(rawName) ? rawName : `${rawName}.png`;
-        const uploaded = await gateway.uploadImage(buffer, filename, asset.mime);
-        await this.store.setAssetGatewayKey(asset.id, uploaded.uri);
-        prepared.push({ path: uploaded.uri, kind: 'image' });
-        break; // 外部网关单参考图限制
-      }
-    }
-    return prepared;
-  }
-
   trim() {
     if (this.tasks.size <= 300) return;
     const finished = [...this.tasks.values()]
@@ -928,6 +1052,33 @@ class TaskManager {
       this.tasks.delete(task.id);
     }
   }
+}
+
+/** 下载项的稳定标识：优先用结果编号，其次地址、视频标识或本地文件路径。 */
+function stableDownloadKey(item, rawUrl, filePath) {
+  const explicit = firstNonEmpty(item.resultId, item.assetId, item.id, item.sha256, item.sha, item.uid, item.key);
+  if (explicit !== '') return 'id:' + String(explicit);
+  if (rawUrl) return 'url:' + rawUrl;
+  if (item.vid) return 'vid:' + String(item.vid);
+  if (filePath) return 'file:' + filePath;
+  return '';
+}
+
+/** 原生通道报错转成白话；只展示现状与下一步，不甩技术细节。 */
+function nativeErrorText(error) {
+  try {
+    const text = humanizeError(error);
+    if (text) return text;
+  } catch { /* 兜底走通用翻译 */ }
+  return friendlyError(error);
+}
+
+function tasksafeLaneAdd(manager, lane, task) {
+  lane.add(() => manager.runTask(task)).catch(async (error) => {
+    if (manager.isTerminal(task)) return;
+    manager.fail(task, error);
+    await manager.persistCanvas(task).catch((writeError) => manager.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
+  });
 }
 
 function mergedPricing(custom = {}) {
@@ -946,6 +1097,7 @@ function mergedPricing(custom = {}) {
 
 /** 生成前先按档位估算；估不出来就记 0，不让定价问题挡住生成。 */
 function pointsFor(task, custom) {
+  if (task.providerId) return 0;
   try {
     const est = estimatePoints({
       kind: task.kind,
@@ -962,6 +1114,7 @@ function pointsFor(task, custom) {
 
 function friendlyError(error) {
   const message = String((error && error.message) || error || '未知错误');
+  if (/^外部渠道「/.test(message)) return message;
   if (/没等到生成结果|桥超时|timeout/i.test(message)) {
     return '豆包没有回结果（可能卡在确认弹窗、会话跳转或排队）。已记录桥接日志：设置 → 打开数据目录 → logs/bridge.log。原始信息：' + message;
   }
@@ -983,4 +1136,4 @@ function friendlyError(error) {
   return message;
 }
 
-module.exports = { TaskManager, friendlyError };
+module.exports = { TaskManager, engineOf, friendlyError };

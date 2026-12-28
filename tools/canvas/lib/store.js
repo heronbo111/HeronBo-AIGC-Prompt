@@ -14,6 +14,12 @@ function userDataDir(rootDir) {
   return rootDir;
 }
 
+// 画布归属元信息统一转成字符串并去掉首尾空白，缺省为空串。
+function cleanMetaText(value, maxLen = 120) {
+  if (value === undefined || value === null) return '';
+  return String(value).trim().slice(0, maxLen);
+}
+
 const MIME_EXT = {
   'image/png': 'png',
   'image/jpeg': 'jpg',
@@ -47,6 +53,9 @@ function sniffKind(buffer, mime) {
     if (buffer.subarray(0, 3).toString('ascii') === 'GIF') return 'image';
     if (buffer.subarray(4, 8).toString('ascii') === 'ftyp') return 'video';
     if (buffer[0] === 0x1a && buffer[1] === 0x45 && buffer[2] === 0xdf && buffer[3] === 0xa3) return 'video';
+    if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'AVI ') return 'video';
+    if (buffer.subarray(0, 3).toString('ascii') === 'FLV') return 'video';
+    if (buffer[0] === 0x30 && buffer[1] === 0x26 && buffer[2] === 0xb2 && buffer[3] === 0x75) return 'video';
     // 音频：ID3 标签 / WAVE / OggS / fLaC / ADTS-AAC / ftypM4A
     if (buffer.subarray(0, 3).toString('ascii') === 'ID3') return 'audio';
     if (buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WAVE') return 'audio';
@@ -115,6 +124,7 @@ class Store {
 
   defaultConfig() {
     return {
+      generator: 'native',
       gateway: { baseUrl: 'http://127.0.0.1:9090', apiKey: '' },
       gatewayStartScript: '',
       doubaoMode: 'doubaowork',
@@ -124,6 +134,7 @@ class Store {
       downloadDir: path.join(this.dataDir, 'downloads'),
       theme: 'light',
       performanceMode: 'auto',
+      providers: [],
     };
   }
 
@@ -171,6 +182,9 @@ class Store {
       items.push({
         id: data.id,
         title: data.title || '未命名画布',
+        projectId: cleanMetaText(data.projectId, 120),
+        projectName: cleanMetaText(data.projectName, 120),
+        version: cleanMetaText(data.version, 80),
         nodeCount: Array.isArray(data.nodes) ? data.nodes.length : 0,
         edgeCount: Array.isArray(data.edges) ? data.edges.length : 0,
         createdAt: data.createdAt || 0,
@@ -195,12 +209,18 @@ class Store {
     return readJson(this.canvasFile(id), null);
   }
 
-  async createCanvas(title = '未命名画布') {
+  async createCanvas(title = '未命名画布', meta = {}) {
+    const metaObj = meta && typeof meta === 'object' ? meta : {};
+    const metaSrc = title && typeof title === 'object' ? { ...title, ...metaObj } : metaObj;
+    const titleText = title && typeof title === 'object' ? metaSrc.title : title;
     const id = 'c' + crypto.randomBytes(9).toString('hex');
     const now = Date.now();
     const canvas = {
       id,
-      title: String(title || '未命名画布').slice(0, 60),
+      title: String(titleText || '未命名画布').slice(0, 60),
+      projectId: cleanMetaText(metaSrc.projectId, 120),
+      projectName: cleanMetaText(metaSrc.projectName, 120),
+      version: cleanMetaText(metaSrc.version, 80),
       createdAt: now,
       updatedAt: now,
       viewport: { x: 120, y: 120, scale: 1 },
@@ -212,24 +232,99 @@ class Store {
   }
 
   async saveCanvas(id, incoming) {
-    const current = await this.readCanvas(id);
-    if (!current) return null;
-    const canvas = {
-      id,
-      title: String(incoming.title || current.title || '未命名画布').slice(0, 60),
-      createdAt: current.createdAt,
-      updatedAt: Date.now(),
-      viewport: this.sanitizeViewport(incoming.viewport || current.viewport),
-      nodes: incoming.nodes === undefined ? current.nodes : this.sanitizeNodes(incoming.nodes),
-      edges: incoming.edges === undefined ? current.edges : this.sanitizeEdges(incoming.edges),
-    };
-    // 同一张画布串行写，避免两次保存交错把文件写成半新半旧。
+    const body = incoming && typeof incoming === 'object' ? incoming : {};
     const prev = this.canvasWriteQueue.get(id) || Promise.resolve();
-    const job = prev.catch(() => {}).then(() => writeJsonAtomic(this.canvasFile(id), canvas));
+    const job = prev.catch(() => {}).then(async () => {
+      const current = await this.readCanvas(id);
+      if (!current) return null;
+      const prevById = new Map((Array.isArray(current.nodes) ? current.nodes : []).map((n) => [n.id, n]));
+      const rawById = new Map((Array.isArray(body.nodes) ? body.nodes : [])
+        .filter((n) => n && n.id)
+        .map((n) => [String(n.id), n]));
+
+      const nodes = body.nodes === undefined ? current.nodes : this.sanitizeNodes(body.nodes).map((node) => {
+        const prevNode = prevById.get(node.id);
+        if (!prevNode) return node;
+        const rawNode = rawById.get(node.id) || {};
+        const mergedAssets = [];
+        const seenAsset = new Set();
+        for (const item of [...(Array.isArray(node.assets) ? node.assets : []), ...(Array.isArray(prevNode.assets) ? prevNode.assets : [])]) {
+          if (!item || !item.id || seenAsset.has(item.id)) continue;
+          seenAsset.add(item.id);
+          mergedAssets.push(item);
+          if (mergedAssets.length >= 24) break;
+        }
+        const assetIds = new Set(mergedAssets.map((a) => a.id));
+        const hasActiveField = rawNode.activeAssetId !== undefined;
+        const wantedActive = String(rawNode.activeAssetId || '').slice(0, 80);
+        const prevActive = String(prevNode.activeAssetId || '').slice(0, 80);
+        const activeAssetId = assetIds.has(wantedActive) && wantedActive
+          ? wantedActive
+          : (!hasActiveField && assetIds.has(prevActive) ? prevActive : '');
+        const prevUpdated = Number(prevNode.updatedAt) || 0;
+        const rawUpdated = Number(rawNode.updatedAt) || 0;
+        return {
+          ...node,
+          assets: mergedAssets,
+          activeAssetId,
+          updatedAt: Math.max(Number(node.updatedAt) || 0, prevUpdated + 1, rawUpdated),
+        };
+      });
+
+      const nodeIds = new Set(nodes.map((n) => n.id));
+      const edges = body.edges === undefined
+        ? current.edges
+        : this.sanitizeEdges(body.edges).filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to));
+      const title = body.title !== undefined ? String(body.title).slice(0, 60) : (current.title || '未命名画布');
+      const prevProjectId = cleanMetaText(current.projectId, 120);
+      const prevProjectName = cleanMetaText(current.projectName, 120);
+      const prevVersion = cleanMetaText(current.version, 80);
+      const projectId = body.projectId !== undefined ? cleanMetaText(body.projectId, 120) : prevProjectId;
+      const projectName = body.projectName !== undefined ? cleanMetaText(body.projectName, 120) : prevProjectName;
+      const version = body.version !== undefined ? cleanMetaText(body.version, 80) : prevVersion;
+      const contentChanged = body.nodes !== undefined || body.edges !== undefined || title !== (current.title || '')
+        || projectId !== prevProjectId || projectName !== prevProjectName || version !== prevVersion;
+      const now = Date.now();
+      const canvas = {
+        id,
+        title,
+        projectId,
+        projectName,
+        version,
+        createdAt: current.createdAt,
+        updatedAt: contentChanged ? Math.max(now, (Number(current.updatedAt) || 0) + 1) : (current.updatedAt || now),
+        viewport: this.sanitizeViewport(body.viewport || current.viewport),
+        nodes,
+        edges,
+      };
+      await writeJsonAtomic(this.canvasFile(id), canvas);
+      return canvas;
+    });
     this.canvasWriteQueue.set(id, job);
-    await job;
-    this.canvasWriteQueue.delete(id);
-    return canvas;
+    try {
+      return await job;
+    } finally {
+      if (this.canvasWriteQueue.get(id) === job) this.canvasWriteQueue.delete(id);
+    }
+  }
+
+  async markInterruptedTasks() {
+    try {
+      const list = await this.listCanvases();
+      for (const item of list) {
+        const doc = await this.readCanvas(item.id);
+        if (!doc || !Array.isArray(doc.nodes)) continue;
+        let touched = false;
+        for (const node of doc.nodes) {
+          if (node && (node.status === 'queued' || node.status === 'running')) {
+            node.status = 'error';
+            node.statusText = '任务因软件重启而中断';
+            touched = true;
+          }
+        }
+        if (touched) await this.saveCanvas(doc.id, doc);
+      }
+    } catch {}
   }
 
   // ── 主体库（人物 / 商品 / 风格，用素材当参考图） ──────────
@@ -318,17 +413,25 @@ class Store {
   /** 生成参数：白名单 + 范围校验，和前端 nodeParams 的默认值保持一致。 */
   sanitizeParams(raw) {
     const source = raw && typeof raw === 'object' ? raw : {};
-    const model = typeof source.model === 'string' && /^[a-z0-9._-]{2,40}$/.test(source.model) ? source.model : '';
-    const quality = ['1K', '2K', '4K', '480P', '720P', '1080P'].includes(source.quality) ? source.quality : '';
+    // 外部渠道的模型 id 带「渠道id:模型名」前缀（如 jimeng:seedream_4.0），冒号、斜杠都得放行。
+    const model = typeof source.model === 'string' && /^[A-Za-z0-9._:/-]{2,80}$/.test(source.model) ? source.model : '';
+    const q = String(source.quality || '').trim();
+    const quality = q && q.length <= 8 && /^([1-4][kK]|[48][0-9]{2}[pP]|[0-9]{3,4}[pP])$/.test(q) ? q : '';
+    const count = Number(source.count);
+    const duration = Number(source.duration);
     return {
       model,
+      ratio: String(source.ratio || '').trim().slice(0, 12),
       quality,
-      count: [1, 2, 4].includes(Number(source.count)) ? Number(source.count) : 1,
-      duration: Math.min(30, Math.max(4, Math.round(Number(source.duration) || 5))),
+      count: Number.isInteger(count) && count >= 1 && count <= 8 ? count : 1,
+      duration: Number.isFinite(duration) && duration > 0 ? Math.min(30, Math.max(4, Math.round(duration))) : 10,
+      transparent: Boolean(source.transparent),
+      resolution: typeof source.resolution === 'string' ? source.resolution.trim().slice(0, 20) : '',
     };
   }
 
-  sanitizeNodes(nodes) {    if (!Array.isArray(nodes)) return [];
+  sanitizeNodes(nodes) {
+    if (!Array.isArray(nodes)) return [];
     const out = [];
     const seen = new Set();
     for (const raw of nodes.slice(0, 2000)) {
@@ -337,32 +440,56 @@ class Store {
       if (!/^[A-Za-z0-9_-]{4,60}$/.test(id) || seen.has(id)) continue;
       seen.add(id);
       const kind = ['image', 'video', 'upload', 'text', 'subject'].includes(raw.kind) ? raw.kind : 'image';
-      const assets = Array.isArray(raw.assets)
-        ? raw.assets.slice(0, 24).map((asset) => ({
-          id: String(asset && asset.id || '').slice(0, 80),
-          kind: asset && ['video', 'audio'].includes(asset.kind) ? asset.kind : 'image',
-          w: Number(asset && asset.w) || 0,
-          h: Number(asset && asset.h) || 0,
-          duration: Number(asset && asset.duration) || 0,
-          coverId: String(asset && asset.coverId || ''),
-        })).filter((asset) => asset.id && this.media.assets[asset.id])
-        : [];
+      const params = this.sanitizeParams(raw.params);
+      const ratio = String(raw.ratio || params.ratio || 'auto').trim().slice(0, 12) || 'auto';
+      params.ratio = ratio;
+      const w = Math.min(900, Math.max(220, Math.round(Number(raw.w) || 300)));
+      const ratioMatch = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(ratio);
+      const ratioH = ratioMatch ? Math.round(w * Number(ratioMatch[2]) / Number(ratioMatch[1])) : 400;
+      const rawH = Number(raw.h);
+      const h = Number.isFinite(rawH) && rawH > 0 ? Math.round(Math.min(1200, Math.max(120, rawH))) : Math.min(1200, Math.max(160, ratioH));
+      const assetSeen = new Set();
+      const assets = [];
+      for (const asset of Array.isArray(raw.assets) ? raw.assets : []) {
+        const assetId = String((asset && asset.id) || '').slice(0, 80);
+        const full = assetId ? this.media.assets[assetId] : null;
+        if (!full || assetSeen.has(assetId)) continue;
+        assetSeen.add(assetId);
+        const assetKind = full.kind || (asset && asset.kind);
+        assets.push({
+          id: assetId,
+          kind: ['video', 'audio'].includes(assetKind) ? assetKind : 'image',
+          w: Number((asset && asset.w) || full.w) || 0,
+          h: Number((asset && asset.h) || full.h) || 0,
+          duration: Number((asset && asset.duration) || full.duration) || 0,
+          coverId: String((asset && asset.coverId) || full.coverId || '').slice(0, 80),
+          previewId: String((asset && asset.previewId) || full.previewId || '').slice(0, 80),
+          name: String((asset && asset.name) || full.name || '').slice(0, 120),
+        });
+        if (assets.length >= 24) break;
+      }
+      const assetIds = new Set(assets.map((a) => a.id));
+      const wantedActive = String(raw.activeAssetId || '').slice(0, 80);
       const node = {
         id,
         kind,
         title: String(raw.title || defaultTitle(kind)).slice(0, 60),
         x: Math.round(Number(raw.x) || 0),
         y: Math.round(Number(raw.y) || 0),
-        w: Math.min(560, Math.max(220, Math.round(Number(raw.w) || 300))),
+        w,
+        h,
         prompt: String(raw.prompt || '').slice(0, 8000),
         text: String(raw.text || '').slice(0, 8000),
-        ratio: String(raw.ratio || '1:1').slice(0, 12),
-        params: this.sanitizeParams(raw.params),
+        ratio,
+        params,
+        activeAssetId: wantedActive && assetIds.has(wantedActive) ? wantedActive : '',
+        tool: String(raw.tool || '').slice(0, 40),
+        projectTag: String(raw.projectTag || '').slice(0, 80),
         builtinItemId: String(raw.builtinItemId || '').slice(0, 80),
         builtinCanvasId: String(raw.builtinCanvasId || '').slice(0, 80),
-        bridgePrompt: String(raw.bridgePrompt || '').slice(0, 8000),
-        bridgeRefCount: Math.max(0, Number(raw.bridgeRefCount) || 0),
-        subjectIds: Array.isArray(raw.subjectIds) ? raw.subjectIds.map((id) => String(id).slice(0, 40)).slice(0, 6) : [],
+        sourceNodeId: String(raw.sourceNodeId || '').slice(0, 60),
+        sourceAssetId: String(raw.sourceAssetId || '').slice(0, 80),
+        subjectIds: Array.isArray(raw.subjectIds) ? Array.from(new Set(raw.subjectIds.map((sid) => String(sid).slice(0, 40)).filter(Boolean))).slice(0, 6) : [],
         subjectId: String(raw.subjectId || '').slice(0, 40),
         status: ['idle', 'queued', 'running', 'error', 'done'].includes(raw.status) ? raw.status : 'idle',
         statusText: String(raw.statusText || '').slice(0, 400),
@@ -370,11 +497,6 @@ class Store {
         createdAt: Number(raw.createdAt) || Date.now(),
         updatedAt: Number(raw.updatedAt) || Date.now(),
       };
-      // 服务重启后不可能还有"进行中"的任务，标记成中断，避免界面永远转圈。
-      if (node.status === 'queued' || node.status === 'running') {
-        node.status = 'error';
-        node.statusText = '任务因软件重启而中断';
-      }
       out.push(node);
     }
     return out;
@@ -419,13 +541,14 @@ class Store {
       return existing;
     }
     const guessedKind = kind || sniffKind(buffer, mime);
+    const finalKind = ['video', 'image', 'audio'].includes(guessedKind) ? guessedKind : 'file';
     const ext = extFor(mime, guessedKind, url);
     const file = `${digest.slice(0, 32)}.${ext}`;
     await fsp.writeFile(path.join(this.mediaDir, file), buffer);
     const asset = {
       id: digest,
       file,
-      kind: guessedKind === 'video' ? 'video' : guessedKind === 'image' ? 'image' : 'file',
+      kind: finalKind,
       mime: mime || '',
       bytes: buffer.length,
       w: Number(w) || 0,
@@ -458,11 +581,15 @@ class Store {
     for (const ref of assets) {
       const full = ref && this.getAsset(ref.id);
       if (!full) continue;
-      if (full.coverId && !ref.coverId) ref.coverId = full.coverId;
-      if (full.previewId && !ref.previewId) ref.previewId = full.previewId;
+      if (full.kind) ref.kind = full.kind;
+      if (full.coverId) ref.coverId = full.coverId;
+      if (full.previewId) ref.previewId = full.previewId;
       if (!ref.w && full.w) ref.w = full.w;
       if (!ref.h && full.h) ref.h = full.h;
       if (!ref.duration && full.duration) ref.duration = full.duration;
+      if (!ref.name && full.name) ref.name = full.name;
+      if (!ref.bytes && full.bytes) ref.bytes = full.bytes;
+      if (!ref.mime && full.mime) ref.mime = full.mime;
     }
     return assets;
   }

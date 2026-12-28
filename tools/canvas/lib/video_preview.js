@@ -6,7 +6,6 @@
 
 const fs = require('fs');
 const fsp = fs.promises;
-const os = require('os');
 const path = require('path');
 const { execFile } = require('child_process');
 
@@ -19,13 +18,22 @@ function run(exe, args, timeout = 120000) {
   });
 }
 
-// 装机目录里画布在 tools/canvas，ffmpeg 在 tools/_vendor/ffmpeg，所以往上找两级。
-// 开发目录没有这套 vendor，就交给系统 PATH。
+// 从当前画布 lib 目录往上找随包自带的 ffmpeg：
+//   散装画布（tools/canvas/lib）往上 2 级就是 tools；
+//   主服务实际加载的压缩版画布（tools/dist/_internal/canvas/lib）往上 4 级到 tools，往上 6 级到安装根目录。
+// 前面都找不到再借开发机 D 盘装机目录的兜底，最后退回系统 PATH。
 function findTool(name) {
+  const root = path.parse(__dirname).root;
+  const exeName = name + '.exe';
   const candidates = [
     process.env['HERONBO_' + name.toUpperCase()],
-    path.join(__dirname, '..', '..', '_vendor', 'ffmpeg', 'bin', name + '.exe'),
-    path.join(__dirname, '..', '_vendor', 'ffmpeg', 'bin', name + '.exe'),
+    path.join(__dirname, '..', '..', '_vendor', 'ffmpeg', 'bin', exeName),
+    path.join(__dirname, '..', '..', '..', '..', '_vendor', 'ffmpeg', 'bin', exeName),
+    path.join(__dirname, '..', '_vendor', 'ffmpeg', 'bin', exeName),
+    path.join(__dirname, '..', '..', '..', '..', '..', '..', 'runtime', 'ffmpeg', 'bin', exeName),
+    path.join(__dirname, '..', '..', '..', '..', 'runtime', 'ffmpeg', 'bin', exeName),
+    // 开发目录不在装机目录里面，借装机目录里的那份用。
+    path.join(root, 'HeronBo Workbench', 'skill', 'tools', '_vendor', 'ffmpeg', 'bin', exeName),
   ].filter(Boolean);
   for (const p of candidates) {
     try { if (fs.existsSync(p)) return p; } catch { /* 找下一个 */ }
@@ -54,7 +62,7 @@ async function probe(file) {
 }
 
 /** 给视频素材补封面、补预览、补宽高时长。失败只影响显示，不影响素材本身。 */
-async function deriveVideo(store, asset) {
+async function deriveVideo(store, asset, { refresh = false } = {}) {
   if (!asset || asset.kind !== 'video') return asset;
   const src = store.assetPath(asset);
   if (!fs.existsSync(src)) return asset;
@@ -65,12 +73,15 @@ async function deriveVideo(store, asset) {
     if (!asset.h && info.h) asset.h = info.h;
     if (!asset.duration && info.duration) asset.duration = info.duration;
   }
-  if (asset.coverId && (asset.previewId || !info || !info.codec || info.codec === 'h264')) {
+  const needPreview = Boolean(info && info.codec && info.codec !== 'h264' && (!asset.previewId || refresh));
+  if (asset.coverId && !needPreview) {
     await store.persistMediaIndex();
     return asset;
   }
 
-  const tmp = path.join(os.tmpdir(), 'hbv-' + asset.id.slice(0, 12) + '-' + Date.now());
+  const tmpRoot = path.join(store.dataDir, 'tmp');
+  await fsp.mkdir(tmpRoot, { recursive: true });
+  const tmp = path.join(tmpRoot, 'hbv-' + asset.id.slice(0, 12) + '-' + Date.now());
   await fsp.mkdir(tmp, { recursive: true });
   try {
     if (!asset.coverId) {
@@ -84,11 +95,12 @@ async function deriveVideo(store, asset) {
       asset.coverId = cover.id;
     }
     // 只有浏览器播不了的编码才转，H.264 直接用原件，不白占一份空间。
-    if (info && info.codec && info.codec !== 'h264' && !asset.previewId) {
+    // 预览只换编码，不压分辨率（超过 1080p 才收一收），不然看着比原片糊。
+    if (needPreview) {
       const mp4 = path.join(tmp, 'preview.mp4');
       await run(findTool('ffmpeg'), ['-hide_banner', '-loglevel', 'error', '-y',
-        '-i', src, '-vf', 'scale=-2:720', '-c:v', 'libx264', '-preset', 'veryfast',
-        '-crf', '26', '-c:a', 'aac', '-movflags', '+faststart', mp4], 300000);
+        '-i', src, '-vf', "scale='min(1920,iw)':-2", '-c:v', 'libx264', '-preset', 'veryfast',
+        '-crf', '22', '-c:a', 'aac', '-movflags', '+faststart', mp4], 300000);
       const preview = await store.saveMedia(await fsp.readFile(mp4), {
         mime: 'video/mp4', kind: 'video', name: (asset.name || '视频') + '·预览',
         source: 'preview', derive: false, w: info.w, h: info.h, duration: info.duration,

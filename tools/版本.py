@@ -374,6 +374,7 @@ def payload(tools_dir=None, urls=None, timeout=12, with_repo=True):
     if rem:
         out["remote"] = {"version": rem.get("version"), "builtAt": rem.get("builtAt") or "",
                          "notes": rem.get("notes") or "",
+                         "notesMd": rem.get("notesMd") or "",
                          "sha256": (pk.get("sha256") or ex.get("sha256") or "")}
     if with_repo:
         n, err = repo_behind(tools_dir)

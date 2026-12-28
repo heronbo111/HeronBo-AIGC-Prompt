@@ -100,14 +100,13 @@ def _kill_holders(d):
     try:
         p = os.path.abspath(d).rstrip("\\")
         script = (
-            "$d = $env:HB_UPD_DIR; $self = [int]$env:HB_UPD_PID; "
+            r'''$d = $env:HB_UPD_DIR; $self = [int]$env:HB_UPD_PID; $pat = [regex]::Escape($d) + '[\\/][^ ]*[\\/]server\.js(\s|"|$)'; '''
             "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
             "Where-Object { "
             "  $_.ProcessId -ne $self -and $_.ProcessId -ne 0 "
             "  -and $_.Name -ne 'powershell.exe' -and $_.Name -ne 'pwsh.exe' -and ("
-            "    ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($d)) -or "
-            "    ($_.CommandLine -and $_.CommandLine.IndexOf($d, [StringComparison]::OrdinalIgnoreCase) -ge 0) -or "
-            "    ($_.Name -eq 'node.exe' -and $_.ExecutablePath -like '*HeronBo*')"
+            "    ($_.ExecutablePath -and $_.Name -ne 'node.exe' -and $_.ExecutablePath.StartsWith($d + '\\')) -or "
+            "    ($_.Name -eq 'node.exe' -and $_.CommandLine -and [regex]::IsMatch($_.CommandLine, $pat))"
             "  )"
             "} | ForEach-Object { "
             "  try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} "
@@ -175,27 +174,62 @@ def _alert(msg):
 
 
 def _sync_outer(d):
-    """在线更新只换 _internal\\，外面那两份（workbench\\ 前端、_version.json）也得跟上。
-
-    2026-11-27 用户报「在线更新后版本号变了、界面一点没变」：exe 自己读 _internal 里的前端
-    没问题，但 skill\\tools 下还有一份 workbench\\ 和 _version.json（给外部脚本/AI 运行时用），
-    更新包不带它们，就出现两份新旧并存——查版本、看界面对不上。摊完顺手同步一次。
-    """
-    root = os.path.dirname(d)          # d 是 dist\，外面那份在 skill\tools\
+    """在线更新换完 _internal 后，把外层技能目录也一起对齐：各项独立容错，最后才写版本号。"""
+    root = os.path.dirname(d)
     src_int = os.path.join(d, INTERNAL)
-    try:
-        v = os.path.join(src_int, "_version.json")
-        if os.path.isfile(v):
-            shutil.copy2(v, os.path.join(root, "_version.json"))
+    done = []
+
+    def _try(label, fn):
+        try:
+            fn()
+            done.append(label)
+        except OSError as e:
+            log(d, "外部同步跳过 %s（权限或占用）：%s" % (label, e))
+
+    def _dirs():
         src_web = os.path.join(src_int, "workbench")
         dst_web = os.path.join(root, "workbench")
         if os.path.isdir(src_web):
             if os.path.isdir(dst_web):
                 shutil.rmtree(dst_web, ignore_errors=True)
             shutil.copytree(src_web, dst_web)
-        log(d, "外部那份也同步了（workbench + _version.json）")
-    except OSError as e:
-        log(d, "外部那份没同步成（不影响运行）：%s" % e)
+
+    def _canvas():
+        src_cv = os.path.join(src_int, "canvas")
+        dst_cv = os.path.join(root, "canvas")
+        if os.path.isdir(src_cv):
+            os.makedirs(dst_cv, exist_ok=True)
+            for sub in ("public", "lib"):
+                s2 = os.path.join(src_cv, sub)
+                d2 = os.path.join(dst_cv, sub)
+                if os.path.isdir(s2):
+                    if os.path.isdir(d2):
+                        shutil.rmtree(d2, ignore_errors=True)
+                    shutil.copytree(s2, d2)
+            for fn in os.listdir(src_cv):
+                s2 = os.path.join(src_cv, fn)
+                if os.path.isfile(s2):
+                    shutil.copy2(s2, os.path.join(dst_cv, fn))
+
+    def _pys():
+        for fn in os.listdir(src_int):
+            if not fn.lower().endswith(".py"):
+                continue
+            sp = os.path.join(src_int, fn)
+            dp = os.path.join(root, fn)
+            if os.path.isfile(sp) and (os.path.isfile(dp) or fn == "workbench_server.py"):
+                shutil.copy2(sp, dp)
+
+    def _ver_file():
+        v = os.path.join(src_int, "_version.json")
+        if os.path.isfile(v):
+            shutil.copy2(v, os.path.join(root, "_version.json"))
+
+    _try("workbench", _dirs)
+    _try("canvas", _canvas)
+    _try("业务 py", _pys)
+    _try("_version.json", _ver_file)
+    log(d, "外部那份同步完成：%s" % ("、".join(done) if done else "无（均因权限跳过，不影响程序运行）"))
 
 
 def tidy_old(d, keep=KEEP_DEFAULT):
@@ -234,6 +268,13 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
     exe_new = os.path.join(src_dir, "score-tool.exe")
     if not os.path.isfile(exe_new):
         return False, "新包里没有 score-tool.exe（%s）" % src_dir
+    # onedir 摊入必须带完整 _internal 运行库：源缺 _internal 时坚决不动旧目录
+    new_int_chk = os.path.join(src_dir, INTERNAL)
+    if not (os.path.isdir(new_int_chk)
+            and os.path.isfile(os.path.join(new_int_chk, "更新助手.py"))
+            and os.path.isfile(os.path.join(new_int_chk, "base_library.zip"))
+            and glob.glob(os.path.join(new_int_chk, "python3*.dll"))):
+        return False, "更新包不完整：缺少 _internal 运行库核心文件，已放弃更新且未改动现有版本"
     ts = _backup_ts(d, ts)
     bak = os.path.join(d, "_old", ts)
     cur_exe = os.path.join(d, "score-tool.exe")
@@ -254,35 +295,33 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
         if os.path.isdir(tmp_int):
             shutil.rmtree(tmp_int, ignore_errors=True)
 
-    def _rollback():
-        """把旧 exe/_internal 挪回原位（新放上的先删/挪掉）。"""
-        try:
-            b_exe = os.path.join(bak, "score-tool.exe")
-            if moved_exe and os.path.isfile(b_exe):
-                if os.path.isfile(cur_exe):
-                    try:
-                        os.remove(cur_exe)
-                    except OSError:
-                        pass
-                _rename_retry(b_exe, cur_exe, "回滚 exe", dir_move=False)
-            b_int = os.path.join(bak, INTERNAL)
-            if moved_int and os.path.isdir(b_int):
-                if os.path.isdir(cur_int):
-                    shutil.rmtree(cur_int, ignore_errors=True)
-                _rename_retry(b_int, cur_int, "回滚 _internal", dir_move=True)
-            _clean_side()
-            log(d, "apply_pkg 失败已回滚（旧文件都在原位；备份目录 %s）" % bak)
-        except OSError as e2:
-            log(d, "!! 回滚也失败：%s（旧文件在 %s，请手动挪回）" % (e2, bak))
+    def _restore_one(label, fn):
+        for _try_i in range(3):
+            try:
+                fn()
+                return True
+            except OSError as e:
+                log(d, "回滚 %s 第 %d 次失败：%s" % (label, _try_i + 1, _human_err(e)))
+                time.sleep(0.6)
+        return False
 
-    # ⚠️ 2026-11-16：**目录不能再 shutil.move**。
-    # move 目录在 Windows 上不是原子操作——_internal 里只要有一个文件被占用
-    # （杀软实时扫描 / 旧进程没退干净），它会搬一半就抛错，留下"旧目录残缺 + 新目录残缺"，
-    # 回滚也可能跟着失败。用户那台 0.6.8 在线更新后正是这个现场：软件自己关掉、
-    # 再打开起不来。改成 **先完整复制到旁路 .new，再靠两次同盘 rename 切换**：
-    # rename 是原子的，要么整块换过去，要么一个字节都不动。
-    # 2026-11-17：动手前先把占着这个目录的残留进程（画布 node 等）收掉，
-    # 否则备份旧 _internal 那一步必然被拒（WinError 5），怎么重试都没用。
+    def _rb_exe():
+        if moved_exe and os.path.isfile(os.path.join(bak, "score-tool.exe")):
+            if os.path.isfile(cur_exe):
+                os.remove(cur_exe)
+            os.rename(os.path.join(bak, "score-tool.exe"), cur_exe)
+
+    def _rb_int():
+        if moved_int and os.path.isdir(os.path.join(bak, INTERNAL)):
+            if os.path.isdir(cur_int):
+                shutil.rmtree(cur_int, ignore_errors=True)
+            os.rename(os.path.join(bak, INTERNAL), cur_int)
+
+    def _rollback():
+        ok_e = _restore_one("exe", _rb_exe)
+        ok_i = _restore_one("_internal", _rb_int)
+        log(d, "已回滚到更新前版本（exe=%s _internal=%s）" % (ok_e, ok_i))
+        return ok_e and ok_i
     _kill_holders(d)
     try:
         # 1) 新件先落到旁路（此步失败时旧件完全没动）
@@ -304,13 +343,26 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
                 _rename_retry(cur_int, os.path.join(bak, INTERNAL),
                               "备份旧 _internal", dir_move=True)
                 moved_int = True
+        # 把旧 _internal 里的本机配置（*.local.json / *.local.md）迁进新目录：
+        # 更新包刻意不带这些文件防止泄露或覆盖本机设置，不迁过来旧目录进 _old 轮替后配置就丢了。
+        old_int_dir = os.path.join(bak, INTERNAL) if moved_int else ""
+        if old_int_dir and os.path.isdir(old_int_dir) and os.path.isdir(tmp_int):
+            for r_dir, d_names, f_names in os.walk(old_int_dir):
+                d_names[:] = [x for x in d_names if x != "__pycache__"]
+                for fn in f_names:
+                    if fn.lower().endswith((".local.json", ".local.md")):
+                        rel_p = os.path.relpath(os.path.join(r_dir, fn), old_int_dir)
+                        dst_p = os.path.join(tmp_int, rel_p)
+                        if not os.path.exists(dst_p):
+                            os.makedirs(os.path.dirname(dst_p), exist_ok=True)
+                            shutil.copy2(os.path.join(r_dir, fn), dst_p)
         # 3) 新件到位（同盘 rename）
         _rename_retry(tmp_exe, cur_exe, "新版 exe 就位", dir_move=False)
         if os.path.isdir(tmp_int):
             _rename_retry(tmp_int, cur_int, "新版 _internal 就位", dir_move=True)
     except OSError as e:
-        _rollback()
-        return False, "摊入失败（%s）" % _human_err(e)
+        rb_ok = _rollback()
+        return False, "摊入失败（%s），%s" % (_human_err(e), "已回滚到原版本" if rb_ok else "回滚未完全成功，请查看 _old 备份")
     _clean_side()
     log(d, "pkg applied: src=%s backup=%s" % (os.path.basename(src_dir), os.path.basename(bak)))
     _sync_outer(d)
