@@ -24,6 +24,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,13 +75,8 @@ def _human_err(e):
     return s
 
 
-def _rename_retry(src, dst, label, dir_move=False):
-    """同盘改名/移动，占用或拒绝访问时隔一下重试。
-
-    2026-11-17 实测 0.7→0.73：旧 `_internal` 备份到 `_old` 时 WinError 5——画布 node
-    残留进程把目录当工作目录占住、或杀软正压在文件上。单步一次失败就整体回滚太脆，
-    这里先原地重试几轮；仍不行再抛给上层回滚。
-    """
+def _rename_retry(src, dst, label, dir_move=False, clean_dir=None):
+    """同盘改名/移动，占用或拒绝访问时隔一下重试；目录移动卡住时中途再清一次占用进程。"""
     last = None
     op = os.rename if dir_move else os.replace
     for attempt in range(1, _RETRY_ATTEMPTS + 1):
@@ -91,6 +87,8 @@ def _rename_retry(src, dst, label, dir_move=False):
             last = e
             if not _is_lock_err(e) or attempt == _RETRY_ATTEMPTS:
                 raise
+            if clean_dir and attempt >= 1:
+                _kill_holders(clean_dir)
             time.sleep(_RETRY_WAIT)
             log(os.path.dirname(os.path.dirname(dst)) if dir_move else os.path.dirname(dst),
                 "retry %s (%d/%d): %s" % (label, attempt, _RETRY_ATTEMPTS, e))
@@ -98,42 +96,165 @@ def _rename_retry(src, dst, label, dir_move=False):
         raise last
 
 
-def _kill_holders(d):
-    """摊入前清场：把占着安装目录的残留进程收掉。
-
-    2026-11-17 实测 0.7→0.73：画布 node 的工作目录就在 `_internal\\canvas` 下，主程序
-    退出后它还在。Windows 不允许把「被进程当成工作目录」的目录树改名，备份旧 `_internal`
-    那一步直接 WinError 5（拒绝访问），_rename_retry 重试 3.5 秒也等不到它自己退——
-    现场表现就是「更新没完成：摊入失败」。
-
-    两个坑，都踩过：
-      * 匹配条件里写死路径，命令行本身含这个路径 → 把自己（powershell 子进程）也命中。
-        所以路径只走环境变量，命令行里不出现；
-      * 再显式排除 powershell / 当前进程，双保险。
-    只动自家进程：exe 或命令行落在安装目录下，或路径带 HeronBo 的 node（工作台自带运行时）。
-    用户全局装的 node（Program Files 那种）不动。
-    """
+def _proc_cwd(pid):
+    """读取进程当前工作目录（CWD 在子目录里会锁住整棵祖先目录的改名）。"""
+    if os.name != "nt":
+        return ""
+    k = ctypes.windll.kernel32
+    ntdll = ctypes.windll.ntdll
+    h = k.OpenProcess(0x1000 | 0x0010, False, int(pid))
+    if not h:
+        return ""
     try:
-        p = os.path.abspath(d).rstrip("\\")
-        script = (
-            r'''$d = $env:HB_UPD_DIR; $self = [int]$env:HB_UPD_PID; $pat = [regex]::Escape($d) + '[\\/][^ ]*[\\/]server\.js(\s|"|$)'; '''
-            "Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
-            "Where-Object { "
-            "  $_.ProcessId -ne $self -and $_.ProcessId -ne 0 "
-            "  -and $_.Name -ne 'powershell.exe' -and $_.Name -ne 'pwsh.exe' -and ("
-            "    ($_.ExecutablePath -and $_.Name -ne 'node.exe' -and $_.ExecutablePath.StartsWith($d + '\\')) -or "
-            "    ($_.Name -eq 'node.exe' -and $_.CommandLine -and [regex]::IsMatch($_.CommandLine, $pat))"
-            "  )"
-            "} | ForEach-Object { "
-            "  try { Stop-Process -Id $_.ProcessId -Force -ErrorAction Stop } catch {} "
-            "}"
-        )
-        env = dict(os.environ)
-        env["HB_UPD_DIR"] = p
-        env["HB_UPD_PID"] = str(os.getpid())
-        subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
-            capture_output=True, timeout=30, creationflags=CREATE_NO_WINDOW, env=env)
+        class PBI(ctypes.Structure):
+            _fields_ = [("ExitStatus", ctypes.c_ulong), ("peb", ctypes.c_void_p),
+                        ("AffinityMask", ctypes.c_size_t), ("BasePriority", ctypes.c_long),
+                        ("UniqueProcessId", ctypes.c_size_t), ("InheritedFromUniqueProcessId", ctypes.c_size_t)]
+        pbi = PBI()
+        ret_len = ctypes.c_ulong(0)
+        r = ntdll.NtQueryInformationProcess(ctypes.c_void_p(h), 0, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(ret_len))
+        if r != 0 or not pbi.peb:
+            return ""
+
+        def rpm(addr, size):
+            buf = ctypes.create_string_buffer(size)
+            read = ctypes.c_size_t(0)
+            if not k.ReadProcessMemory(ctypes.c_void_p(h), ctypes.c_void_p(addr), buf, ctypes.c_size_t(size), ctypes.byref(read)):
+                return b""
+            return buf.raw[:read.value]
+
+        peb_raw = rpm(pbi.peb, 0x30)
+        if len(peb_raw) < 0x28:
+            return ""
+        proc_params = int.from_bytes(peb_raw[0x20:0x28], "little")
+        if not proc_params:
+            return ""
+        curdir_raw = rpm(proc_params + 0x38, 24)
+        if len(curdir_raw) < 16:
+            return ""
+        length, _maxlen = struct.unpack_from("<HH", curdir_raw, 0)
+        bufptr = int.from_bytes(curdir_raw[8:16], "little")
+        if not bufptr or not length or length > 32768:
+            return ""
+        return rpm(bufptr, length).decode("utf-16-le", errors="ignore").rstrip("\\")
+    except Exception:
+        return ""
+    finally:
+        k.CloseHandle(h)
+
+
+def _proc_exe_and_ppid():
+    """枚举全部进程，返回 {pid: (exe_path_lower, ppid, exe_name_lower)}，纯内存接口不走子进程。"""
+    res = {}
+    if os.name != "nt":
+        return res
+    k = ctypes.windll.kernel32
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", ctypes.c_ulong), ("cntUsage", ctypes.c_ulong),
+                    ("th32ProcessID", ctypes.c_ulong), ("th32DefaultHeapID", ctypes.c_void_p),
+                    ("th32ModuleID", ctypes.c_ulong), ("cntThreads", ctypes.c_ulong),
+                    ("th32ParentProcessID", ctypes.c_ulong), ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", ctypes.c_ulong), ("szExeFile", ctypes.c_wchar * 260)]
+
+    snap = k.CreateToolhelp32Snapshot(0x00000002, 0)
+    if snap == ctypes.c_void_p(-1).value or not snap:
+        return res
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        ok = k.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(pe))
+        while ok:
+            pid = int(pe.th32ProcessID)
+            name = str(pe.szExeFile or "").lower()
+            ppid = int(pe.th32ParentProcessID)
+            exe = ""
+            h = k.OpenProcess(0x1000, False, pid)
+            if h:
+                try:
+                    buf = ctypes.create_unicode_buffer(1024)
+                    sz = ctypes.c_ulong(1024)
+                    if k.QueryFullProcessImageNameW(ctypes.c_void_p(h), 0, buf, ctypes.byref(sz)):
+                        exe = (buf.value or "").lower()
+                except Exception:
+                    pass
+                finally:
+                    k.CloseHandle(h)
+            res[pid] = (exe, ppid, name)
+            ok = k.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(pe))
+    finally:
+        k.CloseHandle(snap)
+    return res
+
+
+def _kill_pids(pids):
+    k = ctypes.windll.kernel32 if os.name == "nt" else None
+    killed = []
+    for pid in sorted(set(int(x) for x in pids if x and int(x) > 4)):
+        if k:
+            h = k.OpenProcess(0x0001, False, pid)  # PROCESS_TERMINATE
+            if h:
+                try:
+                    if k.TerminateProcess(ctypes.c_void_p(h), 1):
+                        killed.append(pid)
+                finally:
+                    k.CloseHandle(h)
+        else:
+            try:
+                import signal
+                os.kill(pid, signal.SIGKILL)
+                killed.append(pid)
+            except Exception:
+                pass
+    return killed
+
+
+def _find_holder_pids(d, pmap=None):
+    """找出工作目录或本体落在安装目录 d 下的进程 PID（排除自身/祖先/shell/豆包）。"""
+    pmap = pmap if pmap is not None else _proc_exe_and_ppid()
+    base = os.path.normcase(os.path.abspath(d).rstrip("\\"))
+    prefix = base + "\\"
+    my = int(os.getpid())
+    skip = {0, 4, my}
+    cur = my
+    while cur in pmap:
+        pp = pmap[cur][1]
+        if not pp or pp in skip:
+            break
+        skip.add(pp)
+        cur = pp
+    hits = []
+    for pid, (exe, ppid, name) in pmap.items():
+        if pid in skip or name in ("powershell.exe", "pwsh.exe", "cmd.exe", "explorer.exe"):
+            continue
+        exe_n = exe.replace("/", "\\")
+        if "doubao" in exe_n or "doubaowork" in exe_n:
+            continue
+        if exe_n.startswith(prefix):
+            hits.append(pid)
+            continue
+        cwd_n = (_proc_cwd(pid) or "").replace("/", "\\").lower()
+        if cwd_n and (cwd_n == base or cwd_n.startswith(prefix)):
+            if "doubao" not in cwd_n and "doubaowork" not in cwd_n:
+                hits.append(pid)
+    # 连带命中进程的子进程（例如画布 node 派生的子工具也站在安装目录里）
+    hit_set = set(hits)
+    for pid, (exe, ppid, name) in pmap.items():
+        if pid in skip or name in ("powershell.exe", "pwsh.exe", "explorer.exe"):
+            continue
+        if ppid in hit_set and "doubao" not in exe.replace("/", "\\"):
+            hits.append(pid)
+    return sorted(set(hits))
+
+
+def _kill_holders(d):
+    """摊入前清场：按真实工作目录精准收掉站在安装目录里的残留进程（如主程序退出后遗留的画布 node）。"""
+    try:
+        pids = _find_holder_pids(d)
+        killed = _kill_pids(pids)
+        if killed:
+            log(d, "已收掉占着安装目录的进程：%s" % killed)
+        time.sleep(0.3)
         log(d, "摊入前清场完成（安装目录 %s）" % d)
         return True
     except Exception as e:  # noqa: BLE001
@@ -451,11 +572,11 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
             os.makedirs(bak, exist_ok=True)
             if os.path.isfile(cur_exe):
                 _rename_retry(cur_exe, os.path.join(bak, "score-tool.exe"),
-                              "备份旧 exe", dir_move=False)
+                              "备份旧 exe", dir_move=False, clean_dir=d)
                 moved_exe = True
             if os.path.isdir(cur_int):
                 _rename_retry(cur_int, os.path.join(bak, INTERNAL),
-                              "备份旧 _internal", dir_move=True)
+                              "备份旧 _internal", dir_move=True, clean_dir=d)
                 moved_int = True
         # 把旧 _internal 里的本机配置（*.local.json / *.local.md）迁进新目录：
         # 更新包刻意不带这些文件防止泄露或覆盖本机设置，不迁过来旧目录进 _old 轮替后配置就丢了。
@@ -471,9 +592,9 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
                             os.makedirs(os.path.dirname(dst_p), exist_ok=True)
                             shutil.copy2(os.path.join(r_dir, fn), dst_p)
         # 3) 新件到位（同盘 rename）
-        _rename_retry(tmp_exe, cur_exe, "新版 exe 就位", dir_move=False)
+        _rename_retry(tmp_exe, cur_exe, "新版 exe 就位", dir_move=False, clean_dir=d)
         if os.path.isdir(tmp_int):
-            _rename_retry(tmp_int, cur_int, "新版 _internal 就位", dir_move=True)
+            _rename_retry(tmp_int, cur_int, "新版 _internal 就位", dir_move=True, clean_dir=d)
     except OSError as e:
         rb_ok = _rollback()
         _clean_side()
