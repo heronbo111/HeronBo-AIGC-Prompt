@@ -49,13 +49,29 @@ def _is_lock_err(e):
 
 
 def _human_err(e):
-    """把系统错误翻成大白话（界面文案纪律：不堆错误号）。"""
+    """把系统错误翻成大白话（界面文案纪律：不堆错误号、不刷英文长路径）。"""
     w = getattr(e, "winerror", None)
     if w == 5:
-        return "安装目录被后台程序占用，或当前账号没有写入权限"
+        return "安装目录被后台程序占用，或安全管家拦住了文件写入"
     if w == 32:
         return "程序文件正被其他程序占用"
-    return str(e)
+    s = str(e)
+    if "Permission denied" in s or "WinError 5" in s:
+        names = []
+        try:
+            fn0 = getattr(e, "filename", None)
+            if fn0:
+                names.append(os.path.basename(str(fn0)))
+            for item in (e.args[0] if e.args and isinstance(e.args[0], list) else []):
+                if isinstance(item, (list, tuple)) and item:
+                    bn = os.path.basename(str(item[1] if len(item) > 1 else item[0]))
+                    if bn and bn not in names:
+                        names.append(bn)
+        except Exception:
+            pass
+        tip = ("（涉及文件：" + "、".join(names[:3]) + "）") if names else ""
+        return "部分文件被安全防护软件拦着没拷进去%s" % tip
+    return s
 
 
 def _rename_retry(src, dst, label, dir_move=False):
@@ -255,6 +271,104 @@ def tidy_old(d, keep=KEEP_DEFAULT):
         pass
 
 
+def _sha256_short_eq(p1, p2):
+    try:
+        if not (os.path.isfile(p1) and os.path.isfile(p2)):
+            return False
+        if os.path.getsize(p1) != os.path.getsize(p2):
+            return False
+        def h(p):
+            m = hashlib.sha256()
+            with open(p, "rb") as f:
+                for b in iter(lambda: f.read(1 << 20), b""):
+                    m.update(b)
+            return m.hexdigest()
+        return h(p1) == h(p2)
+    except OSError:
+        return False
+
+
+def _copy_one_robust(src, dst, old_src, rel, d):
+    """拷单个文件：退避重试 → 暂存 .hbpart 后改名 → 旧目录同哈希同款补入。"""
+    last_err = None
+    for wait_s in (0.0, 0.6, 1.2):
+        if wait_s:
+            time.sleep(wait_s)
+        try:
+            if os.path.isfile(dst):
+                os.remove(dst)
+            shutil.copy2(src, dst)
+            return True
+        except OSError as e:
+            last_err = e
+    if _sha256_short_eq(src, dst):
+        log(d, "拷入重试时目标已就位且指纹一致，放行：%s" % rel)
+        return True
+
+    # 第二道：先写成普通后缀文件再改名，绕开按目标 DLL 文件名直接写入的拦截
+    def _via_part(from_p):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        part = dst + ".hbpart"
+        try:
+            if os.path.isfile(part):
+                os.remove(part)
+            shutil.copyfile(from_p, part)
+            if not _sha256_short_eq(src, part):
+                raise OSError("暂存文件指纹不符：%s" % rel)
+            if os.path.isfile(dst):
+                os.remove(dst)
+            os.replace(part, dst)
+            return _sha256_short_eq(src, dst)
+        finally:
+            try:
+                if os.path.isfile(part):
+                    os.remove(part)
+            except OSError:
+                pass
+
+    try:
+        if _via_part(src):
+            log(d, "直拷被拦，改用暂存改名就位：%s" % rel)
+            return True
+    except OSError as e2:
+        last_err = e2
+
+    # 第三道：新旧两版该文件本来就没变（指纹一致），从旧目录未被锁的同款复制过去
+    if old_src and _sha256_short_eq(src, old_src):
+        try:
+            if _via_part(old_src):
+                log(d, "防护软件拦了直拷，已从旧目录同款文件补入：%s" % rel)
+                return True
+        except OSError as e3:
+            last_err = e3
+    raise last_err if isinstance(last_err, OSError) else OSError("拷入失败：%s" % rel)
+
+
+def _copy_tree_robust(src_dir, dst_dir, old_int_dir, d):
+    """整棵运行库目录防拦截拷贝：逐文件容错 + 拷完核对文件总数，少一个都不算成功。"""
+    src_files = []
+    for r_dir, d_names, f_names in os.walk(src_dir):
+        d_names[:] = [x for x in d_names if x != "__pycache__"]
+        rel_d = os.path.relpath(r_dir, src_dir)
+        os.makedirs(dst_dir if rel_d == "." else os.path.join(dst_dir, rel_d), exist_ok=True)
+        for fn in f_names:
+            s = os.path.join(r_dir, fn)
+            rel = fn if rel_d == "." else os.path.join(rel_d, fn)
+            src_files.append((s, os.path.join(dst_dir, rel), rel))
+    # 目录也建上（含空目录）
+    for r_dir, d_names, _ in os.walk(src_dir):
+        d_names[:] = [x for x in d_names if x != "__pycache__"]
+        rel_d = os.path.relpath(r_dir, src_dir)
+        if rel_d != ".":
+            os.makedirs(os.path.join(dst_dir, rel_d), exist_ok=True)
+    for s, t, rel in src_files:
+        fallback = os.path.join(old_int_dir, rel) if old_int_dir else ""
+        _copy_one_robust(s, t, fallback, rel, d)
+    missing = [rel for _, t, rel in src_files if not os.path.isfile(t)]
+    if missing:
+        raise OSError("运行库拷贝不完整，缺少 %d 个文件（如 %s）" % (len(missing), "、".join(missing[:3])))
+
+
 def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
     """onedir 换位：把 src_dir 里的 score-tool.exe 与 _internal\\ 摊到 d，旧的挪进 d\\_old\\<ts>\\。
 
@@ -331,7 +445,7 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
         if os.path.isdir(new_int):
             if os.path.isdir(tmp_int):
                 shutil.rmtree(tmp_int, ignore_errors=True)
-            shutil.copytree(new_int, tmp_int)
+            _copy_tree_robust(new_int, tmp_int, cur_int, d)
         # 2) 备份旧件（同盘 rename；占用/拒绝访问先原地重试几轮）
         if os.path.isfile(cur_exe) or os.path.isdir(cur_int):
             os.makedirs(bak, exist_ok=True)
@@ -362,6 +476,7 @@ def apply_pkg(d, src_dir, keep=KEEP_DEFAULT, ts=None, move_src=True):
             _rename_retry(tmp_int, cur_int, "新版 _internal 就位", dir_move=True)
     except OSError as e:
         rb_ok = _rollback()
+        _clean_side()
         return False, "摊入失败（%s），%s" % (_human_err(e), "已回滚到原版本" if rb_ok else "回滚未完全成功，请查看 _old 备份")
     _clean_side()
     log(d, "pkg applied: src=%s backup=%s" % (os.path.basename(src_dir), os.path.basename(bak)))
@@ -578,13 +693,17 @@ def main(argv=None):
         return 0
     srcp = a.src if os.path.isabs(a.src) else os.path.join(d, a.src)
     if os.path.isfile(srcp) and srcp.lower().endswith(".zip"):
-        tmp = tempfile.mkdtemp(prefix="heronbo_pkg_")
+        try:
+            tmp = tempfile.mkdtemp(prefix="_unpack_", dir=d)   # 放安装同盘，避开杀软重点盯防的系统临时目录
+        except OSError:
+            tmp = tempfile.mkdtemp(prefix="heronbo_pkg_")
         try:
             with zipfile.ZipFile(srcp) as z:
                 for n in z.namelist():                 # 防目录穿越：只解常规相对路径
                     if os.path.isabs(n) or ".." in n.replace("\\", "/").split("/"):
                         return 3, "包里路径不合法：%s" % n
                 z.extractall(tmp)
+            time.sleep(2.0)                          # 给实时防护首轮扫描刚解压出来的新文件留点收尾时间
             root = tmp
             if not os.path.isfile(os.path.join(root, "score-tool.exe")):
                 for x in os.listdir(root):             # 兼容"zip 里套了一层同名目录"
@@ -637,8 +756,14 @@ def main(argv=None):
         ok, why = swap(d, a.src, keep=a.keep)
     if not ok:
         log(d, "swap failed: %s" % why)
-        _alert("更新没有装上：%s\n\n旧版还在，可以直接打开工作台继续用。\n"
-               "详细记录在同目录的 %s。" % (why, LOG_NAME))
+        extra = ""
+        if any(k in why for k in ("安全防护", "拒绝访问", "占用", "权限", "Permission")):
+            extra = ("\n\n这多半是电脑上的安全管家（如 360 主动防御）正拦着文件替换，旧版已经完好恢复。你可以：\n"
+                     "1）过一会儿再点一次「立即更新」（第二次防护软件通常会放行）；\n"
+                     "2）把安装文件夹加进安全管家的信任区后再更新；\n"
+                     "3）直接下载完整安装包双击覆盖安装，设置不会丢。")
+        _alert("更新没有装上：%s\n\n旧版还在，可以直接打开工作台继续用。%s\n"
+               "详细记录在同目录的 %s。" % (why, extra, LOG_NAME))
         return 2
     # 换位后**稍等再启动**：新 exe 刚落盘，杀软的实时扫描经常正踩在它上面——
     # 2026-10-06 实测（本机更新 v0.5.1）：秒启动的那次解包被打断（_MEI 里只有 20 个
