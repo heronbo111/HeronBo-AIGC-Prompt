@@ -24,7 +24,7 @@ function run(exe, args, timeout = 120000) {
 // 前面都找不到再借开发机 D 盘装机目录的兜底，最后退回系统 PATH。
 function findTool(name) {
   const root = path.parse(__dirname).root;
-  const exeName = name + '.exe';
+  const exeName = process.platform === 'win32' ? name + '.exe' : name;
   const candidates = [
     process.env['HERONBO_' + name.toUpperCase()],
     path.join(__dirname, '..', '..', '_vendor', 'ffmpeg', 'bin', exeName),

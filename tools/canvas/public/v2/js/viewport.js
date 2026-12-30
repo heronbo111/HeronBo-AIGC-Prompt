@@ -13,8 +13,7 @@ let _inited = false;
 let spaceDown = false;
 let active = null;
 let suppressContextMenuUntil = 0;
-let lastKnownSelEdge = null;
-let edgeSelWatchBusy = false;
+let lastEdgeDeleteAt = 0;
 let initialEdgesDrawn = false;
 let hoverEdgeId = null;
 let hasActiveFlow = false;
@@ -437,12 +436,59 @@ function portAnchorWorld(nodeId, dir) {
   return dir === 'in' ? { x: box.x, y: cy } : { x: box.x + box.w, y: cy };
 }
 
-// 贝塞尔曲线：正向控制点偏移 clamp(|dx|*0.5, 40, 220)，目标在源左侧时偏移 max(|dx|*0.6, 120) 外扩成环
-function bezierD(x1, y1, x2, y2) {
+// 贝塞尔控制点：左到右走常规水平 S 曲线；目标在源左侧时温和回折，限制外扩避免甩出画布或绕出夸张大环
+function bezierCtrl(x1, y1, x2, y2) {
   const dx = x2 - x1;
-  const adx = Math.abs(dx);
-  const off = dx >= 0 ? clamp(adx * 0.5, 40, 220) : Math.max(adx * 0.6, 120);
-  return `M ${r2(x1)} ${r2(y1)} C ${r2(x1 + off)} ${r2(y1)}, ${r2(x2 - off)} ${r2(y2)}, ${r2(x2)} ${r2(y2)}`;
+  if (dx >= 0) {
+    const off = clamp(dx * 0.5, 40, 200);
+    return { p1x: x1 + off, p1y: y1, p2x: x2 - off, p2y: y2 };
+  }
+  const off = clamp(Math.abs(dx) * 0.45, 64, 140);
+  const my = (y1 + y2) / 2;
+  return { p1x: x1 + off, p1y: my, p2x: x2 - off, p2y: my };
+}
+
+function bezierD(x1, y1, x2, y2) {
+  const c = bezierCtrl(x1, y1, x2, y2);
+  return `M ${r2(x1)} ${r2(y1)} C ${r2(c.p1x)} ${r2(c.p1y)}, ${r2(c.p2x)} ${r2(c.p2y)}, ${r2(x2)} ${r2(y2)}`;
+}
+
+// 取三次贝塞尔曲线上 t 处的点与单位切向，用来把箭头放在 t=0.72、中点删除钮放在线上没被卡片挡住的暴露位置
+function bezierPointAt(x1, y1, x2, y2, t) {
+  const c = bezierCtrl(x1, y1, x2, y2);
+  const p0x = x1, p0y = y1, p1x = c.p1x, p1y = c.p1y, p2x = c.p2x, p2y = c.p2y, p3x = x2, p3y = y2;
+  const mt = 1 - t;
+  const bx = mt * mt * mt * p0x + 3 * mt * mt * t * p1x + 3 * mt * t * t * p2x + t * t * t * p3x;
+  const by = mt * mt * mt * p0y + 3 * mt * mt * t * p1y + 3 * mt * t * t * p2y + t * t * t * p3y;
+  const dx = 3 * mt * mt * (p1x - p0x) + 6 * mt * t * (p2x - p1x) + 3 * t * t * (p3x - p2x);
+  const dy = 3 * mt * mt * (p1y - p0y) + 6 * mt * t * (p2y - p1y) + 3 * t * t * (p3y - p2y);
+  const len = Math.hypot(dx, dy) || 1;
+  return { x: bx, y: by, ux: dx / len, uy: dy / len };
+}
+
+function pickDelPoint(x1, y1, x2, y2, edgeId) {
+  const ts = [0.5, 0.44, 0.56, 0.38, 0.62, 0.32, 0.68, 0.26, 0.74, 0.2, 0.8, 0.14, 0.86];
+  const w = window.innerWidth || 1200, h = window.innerHeight || 800;
+  const cardRects = [];
+  if (S.doc && Array.isArray(S.doc.nodes)) {
+    for (const n of S.doc.nodes) {
+      const el = findNodeEl(n.id);
+      if (el) cardRects.push(el.getBoundingClientRect());
+    }
+  }
+  const inCards = (sx, sy) => cardRects.some((r) => sx > r.left - 6 && sx < r.right + 6 && sy > r.top - 6 && sy < r.bottom + 6);
+  let fallback = null;
+  for (const t of ts) {
+    const pt = bezierPointAt(x1, y1, x2, y2, t);
+    const s = worldToScreen(pt.x, pt.y);
+    if (s.x < 60 || s.y < 60 || s.x > w - 60 || s.y > h - 160) continue;
+    if (!fallback && !inCards(s.x, s.y)) fallback = pt;
+    const el = document.elementFromPoint(s.x, s.y);
+    if (el && (el.getAttribute('data-edge-id') === edgeId || (el.closest('.hb-edge-del') && el.closest('.hb-edge-del').getAttribute('data-edge-del-btn') === edgeId))) {
+      return pt;
+    }
+  }
+  return fallback || bezierPointAt(x1, y1, x2, y2, 0.5);
 }
 
 function isNodeActiveFlow(node) {
@@ -464,6 +510,8 @@ function removeEdgePair(pair) {
   if (pair.line) pair.line.remove();
   if (pair.hit) pair.hit.remove();
   if (pair.flow) pair.flow.remove();
+  if (pair.arrow) pair.arrow.remove();
+  if (pair.del) pair.del.remove();
 }
 
 function createEdgePair(id) {
@@ -486,13 +534,19 @@ function createEdgePair(id) {
   flow.style.pointerEvents = 'none';
   flow.style.display = 'none';
 
+  const arrow = document.createElementNS(ns, 'path');
+  arrow.setAttribute('class', 'hb-edge-arrow');
+  arrow.setAttribute('data-edge-arrow-for', id);
+  arrow.setAttribute('fill', 'rgba(30, 58, 96, 0.48)');
+  arrow.style.pointerEvents = 'none';
+
   const hit = document.createElementNS(ns, 'path');
   hit.setAttribute('class', 'hb-edge-hit');
   hit.setAttribute('data-edge-hit', '1');
   hit.setAttribute('data-edge-id', id);
   hit.setAttribute('fill', 'none');
   hit.setAttribute('stroke', 'transparent');
-  hit.setAttribute('stroke-width', '14');
+  hit.setAttribute('stroke-width', '20');
   hit.style.pointerEvents = 'stroke';
   hit.style.cursor = 'pointer';
   hit.addEventListener('pointerenter', () => {
@@ -508,11 +562,53 @@ function createEdgePair(id) {
     }
   });
 
+  const del = document.createElementNS(ns, 'g');
+  del.setAttribute('class', 'hb-edge-del');
+  del.setAttribute('data-edge-del-btn', id);
+  del.style.pointerEvents = 'all';
+  del.style.cursor = 'pointer';
+  del.style.display = 'none';
+  const delCircle = document.createElementNS(ns, 'circle');
+  delCircle.setAttribute('r', '12');
+  delCircle.setAttribute('fill', '#ffffff');
+  delCircle.setAttribute('stroke', '#009efa');
+  delCircle.setAttribute('stroke-width', '2');
+  const delCross = document.createElementNS(ns, 'path');
+  delCross.setAttribute('d', 'M-4.5 -4.5 L4.5 4.5 M4.5 -4.5 L-4.5 4.5');
+  delCross.setAttribute('stroke', '#009efa');
+  delCross.setAttribute('stroke-width', '2.2');
+  delCross.setAttribute('stroke-linecap', 'round');
+  delCross.setAttribute('fill', 'none');
+  const delTitle = document.createElementNS(ns, 'title');
+  delTitle.textContent = '断开这条连线';
+  del.appendChild(delCircle);
+  del.appendChild(delCross);
+  del.appendChild(delTitle);
+  del.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    lastEdgeDeleteAt = performance.now();
+    actions.removeEdge(id);
+  });
+  del.addEventListener('click', (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (S.doc && S.doc.edges.some((x) => x.id === id)) {
+      lastEdgeDeleteAt = performance.now();
+      actions.removeEdge(id);
+    }
+  });
+  del.addEventListener('mouseenter', () => { delCircle.setAttribute('fill', '#eaf6ff'); });
+  del.addEventListener('mouseleave', () => { delCircle.setAttribute('fill', '#ffffff'); });
+
   const group = edgesGroupEl();
   group.appendChild(line);
   group.appendChild(flow);
+  group.appendChild(arrow);
   group.appendChild(hit);
-  return { line, flow, hit };
+  group.appendChild(del);
+  return { line, flow, arrow, hit, del };
 }
 
 function renderEdges() {
@@ -546,7 +642,7 @@ function renderEdges() {
     alive.add(e.id);
 
     let pair = edgeNodes.get(e.id);
-    if (!pair || !pair.line.isConnected || !pair.hit.isConnected || !pair.flow || !pair.flow.isConnected) {
+    if (!pair || !pair.line.isConnected || !pair.hit.isConnected || !pair.flow || !pair.flow.isConnected || !pair.arrow || !pair.del) {
       if (pair) removeEdgePair(pair);
       pair = createEdgePair(e.id);
       edgeNodes.set(e.id, pair);
@@ -565,11 +661,25 @@ function renderEdges() {
     if (clsChanged) pair.line.setAttribute('class', cls);
 
     const wantStroke = isSel ? 'var(--hb-blue, #009efa)' : (isHov ? hoverStroke : baseStroke);
-    const wantWidth = isSel ? '2.4' : (isHov ? '2' : '1.6');
+    const wantWidth = isSel ? '2.6' : (isHov ? '2' : '1.8');
     if (pair.line.getAttribute('stroke') !== wantStroke) pair.line.setAttribute('stroke', wantStroke);
     if (pair.line.getAttribute('stroke-width') !== wantWidth) pair.line.setAttribute('stroke-width', wantWidth);
     const wantGlow = isSel ? 'drop-shadow(0 0 6px rgba(0, 158, 250, 0.5))' : '';
     if (pair.line.style.filter !== wantGlow) pair.line.style.filter = wantGlow;
+
+    const atArrow = bezierPointAt(p1.x, p1.y, p2.x, p2.y, 0.72);
+    const tipX = atArrow.x + atArrow.ux * 7, tipY = atArrow.y + atArrow.uy * 7;
+    const bx = atArrow.x - atArrow.ux * 5.5, by = atArrow.y - atArrow.uy * 5.5;
+    const nx = -atArrow.uy * 6, ny = atArrow.ux * 6;
+    const arrowD = `M ${r2(tipX)} ${r2(tipY)} L ${r2(bx + nx)} ${r2(by + ny)} L ${r2(bx - nx)} ${r2(by - ny)} Z`;
+    if (pair.arrow.getAttribute('d') !== arrowD) pair.arrow.setAttribute('d', arrowD);
+    const arrowColor = isSel ? '#009efa' : (isHov ? (dark ? '#94bef0' : '#2a5888') : (dark ? '#7fa4cf' : '#4d6a8c'));
+    if (pair.arrow.getAttribute('fill') !== arrowColor) pair.arrow.setAttribute('fill', arrowColor);
+
+    const mid = isSel ? pickDelPoint(p1.x, p1.y, p2.x, p2.y, e.id) : bezierPointAt(p1.x, p1.y, p2.x, p2.y, 0.5);
+    pair.del.setAttribute('transform', `translate(${r2(mid.x)} ${r2(mid.y)})`);
+    const delDisp = isSel ? '' : 'none';
+    if (pair.del.style.display !== delDisp) pair.del.style.display = delDisp;
 
     // 若样式表已给 .hb-edge.flow 配了虚线，就不再叠第二条虚线，避免双线重叠
     if (flow && (clsChanged || pair.flowViaCss === undefined)) {
@@ -585,10 +695,12 @@ function renderEdges() {
       if (pair.flow.style.display !== disp) pair.flow.style.display = disp;
     }
     if (showFlow) anyFlow = true;
-    if (isSel && group.lastElementChild !== pair.hit) {
+    if (isSel && group.lastElementChild !== pair.del) {
       group.appendChild(pair.line);
       if (pair.flow) group.appendChild(pair.flow);
+      group.appendChild(pair.arrow);
       group.appendChild(pair.hit);
+      group.appendChild(pair.del);
     }
   }
 
@@ -874,47 +986,212 @@ function drawGuides(lines) {
   }
 }
 
+let lastRejectKey = '';
+let wireTipEl = null;
+let wireTipTimer = null;
+
+function clearOneDropTarget(el) {
+  if (!el) return;
+  el.classList.remove('drop-target', 'hb-drop-bad', 'hb-drop-flip', 'hb-shake-once');
+  el.querySelectorAll('.hb-port.port-drop-bad, .hb-port.port-drop-ok').forEach((p) => {
+    p.classList.remove('port-drop-bad', 'port-drop-ok');
+  });
+  el.style.outline = el.dataset.hbPrevOutline || '';
+  el.style.outlineOffset = el.dataset.hbPrevOutlineOffset || '';
+  delete el.dataset.hbDrop;
+  delete el.dataset.hbDropMode;
+  delete el.dataset.hbPrevOutline;
+  delete el.dataset.hbPrevOutlineOffset;
+}
+
 function clearWireVisual() {
   const tw = tempWireEl();
   if (tw) {
     tw.setAttribute('d', '');
     tw.classList.add('hidden');
+    tw.classList.remove('hb-temp-wire-bad');
   }
   clearDropTarget();
 }
 
 function clearDropTarget() {
-  document.querySelectorAll('[data-hb-drop="1"]').forEach((el) => {
-    el.classList.remove('drop-target');
-    el.style.outline = el.dataset.hbPrevOutline || '';
-    el.style.outlineOffset = el.dataset.hbPrevOutlineOffset || '';
-    delete el.dataset.hbDrop;
-    delete el.dataset.hbPrevOutline;
-    delete el.dataset.hbPrevOutlineOffset;
+  document.querySelectorAll('[data-hb-drop="1"]').forEach((el) => clearOneDropTarget(el));
+  document.querySelectorAll('.hb-port.port-drop-bad, .hb-port.port-drop-ok').forEach((p) => {
+    p.classList.remove('port-drop-bad', 'port-drop-ok');
   });
+  lastRejectKey = '';
 }
 
-function setDropTarget(el) {
+function setDropTarget(el, status = 'ok', rejectKey = '', portDir = '') {
   document.querySelectorAll('[data-hb-drop="1"]').forEach((old) => {
-    if (old !== el) {
-      old.classList.remove('drop-target');
-      old.style.outline = old.dataset.hbPrevOutline || '';
-      old.style.outlineOffset = old.dataset.hbPrevOutlineOffset || '';
-      delete old.dataset.hbDrop;
-      delete old.dataset.hbPrevOutline;
-      delete old.dataset.hbPrevOutlineOffset;
-    }
+    if (old !== el) clearOneDropTarget(old);
   });
-  if (!el) return;
-  if (el.dataset.hbDrop === '1' && el.classList.contains('drop-target')) return;
+  if (!el) {
+    lastRejectKey = '';
+    return;
+  }
   if (!el.dataset.hbDrop) {
     el.dataset.hbPrevOutline = el.style.outline || '';
     el.dataset.hbPrevOutlineOffset = el.style.outlineOffset || '';
     el.dataset.hbDrop = '1';
   }
-  el.classList.add('drop-target');
-  el.style.outline = '2px solid var(--hb-blue, #009efa)';
+  el.dataset.hbDropMode = status;
+  el.classList.toggle('drop-target', status !== 'bad');
+  el.classList.toggle('hb-drop-bad', status === 'bad');
+  el.classList.toggle('hb-drop-flip', status === 'flip');
+  el.style.outline = status === 'bad'
+    ? '2px solid var(--bad, #ef4444)'
+    : (status === 'flip' ? '2px solid #7c3aed' : '2px solid var(--hb-blue, #009efa)');
   el.style.outlineOffset = '2px';
+
+  const wantIn = portDir !== 'in';
+  const port = el.querySelector(wantIn ? '[data-port="in"]' : '[data-port="out"]') || el.querySelector('.hb-port');
+  if (port) {
+    port.classList.toggle('port-drop-bad', status === 'bad');
+    port.classList.toggle('port-drop-ok', status !== 'bad');
+  }
+
+  if (status === 'bad') {
+    const key = String(rejectKey || el.id || 'bad');
+    if (key !== lastRejectKey) {
+      el.classList.remove('hb-shake-once');
+      void el.offsetWidth;
+      el.classList.add('hb-shake-once');
+      lastRejectKey = key;
+    }
+  } else {
+    lastRejectKey = '';
+  }
+}
+
+function ensureWireTip() {
+  if (wireTipEl && wireTipEl.isConnected) return wireTipEl;
+  wireTipEl = document.createElement('div');
+  wireTipEl.id = 'hbWireTip';
+  wireTipEl.className = 'hb-wire-tip hidden';
+  wireTipEl.setAttribute('aria-hidden', 'true');
+  wireTipEl.innerHTML = '<div class="hb-wire-tip-ic"></div><div class="hb-wire-tip-main"><div class="hb-wire-tip-title"></div><div class="hb-wire-tip-sub"></div></div>';
+  document.body.appendChild(wireTipEl);
+  return wireTipEl;
+}
+
+function showWireTip(state, clientX, clientY) {
+  if (!state || !state.title) { hideWireTip(); return; }
+  if (wireTipTimer) { clearTimeout(wireTipTimer); wireTipTimer = null; }
+  const el = ensureWireTip();
+  el.classList.remove('hb-wire-tip-shake', 'hb-wire-tip-fadeout', 'is-bad', 'is-ok', 'is-flip', 'is-info');
+  el.classList.add('is-' + (state.tone || 'info'));
+  const ic = el.querySelector('.hb-wire-tip-ic');
+  const tEl = el.querySelector('.hb-wire-tip-title');
+  const sEl = el.querySelector('.hb-wire-tip-sub');
+  if (ic) ic.textContent = state.tone === 'bad' ? '!' : (state.tone === 'ok' ? '✓' : (state.tone === 'flip' ? '↔' : '+'));
+  if (tEl) tEl.textContent = state.title;
+  if (sEl) {
+    sEl.textContent = state.sub || '';
+    sEl.classList.toggle('hidden', !state.sub);
+  }
+  el.style.visibility = 'hidden';
+  el.classList.remove('hidden');
+  const w = el.offsetWidth || 220;
+  const h = el.offsetHeight || 48;
+  const vw = window.innerWidth || document.documentElement.clientWidth || 1200;
+  const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+  let left = clientX + 20;
+  let top = clientY + 20;
+  if (left + w > vw - 10) left = clientX - w - 18;
+  if (top + h > vh - 10) top = clientY - h - 16;
+  left = Math.max(8, Math.min(left, vw - w - 8));
+  top = Math.max(8, Math.min(top, vh - h - 8));
+  el.style.left = Math.round(left) + 'px';
+  el.style.top = Math.round(top) + 'px';
+  el.style.visibility = 'visible';
+}
+
+function hideWireTip() {
+  if (wireTipTimer) { clearTimeout(wireTipTimer); wireTipTimer = null; }
+  if (!wireTipEl) return;
+  wireTipEl.classList.remove('hb-wire-tip-shake', 'hb-wire-tip-fadeout');
+  wireTipEl.classList.add('hidden');
+}
+
+function dismissWireTipWithAnim() {
+  if (!wireTipEl || wireTipEl.classList.contains('hidden')) { hideWireTip(); return; }
+  if (wireTipTimer) { clearTimeout(wireTipTimer); wireTipTimer = null; }
+  const el = wireTipEl;
+  el.classList.remove('hb-wire-tip-shake', 'hb-wire-tip-fadeout');
+  void el.offsetWidth;
+  el.classList.add('hb-wire-tip-shake');
+  wireTipTimer = setTimeout(() => {
+    if (!wireTipEl || !wireTipEl.isConnected) return;
+    wireTipEl.classList.add('hb-wire-tip-fadeout');
+    wireTipTimer = setTimeout(() => hideWireTip(), 300);
+  }, 650);
+}
+
+function playWireRetract(d) {
+  const tw = tempWireEl();
+  if (!tw || !tw.parentNode || !d) return;
+  const NS = 'http://www.w3.org/2000/svg';
+  const ghost = document.createElementNS(NS, 'path');
+  ghost.setAttribute('class', 'hb-temp-wire-retract');
+  ghost.setAttribute('d', d);
+  ghost.setAttribute('fill', 'none');
+  ghost.setAttribute('pathLength', '1');
+  ghost.setAttribute('data-wire-retract', '1');
+  tw.parentNode.insertBefore(ghost, tw.nextSibling);
+  setTimeout(() => { if (ghost.parentNode) ghost.remove(); }, 480);
+}
+
+function bounceRejectNode(el) {
+  if (!el || !el.isConnected) return;
+  el.classList.remove('hb-drop-reject-bounce');
+  void el.offsetWidth;
+  el.classList.add('hb-drop-reject-bounce');
+  setTimeout(() => { el.classList.remove('hb-drop-reject-bounce'); }, 450);
+}
+
+function computeWirePathD(g, targetId, clientX, clientY) {
+  const pFixed = portAnchorWorld(g.fromId, g.portDir) || g.startWorld;
+  if (g.portDir === 'out') {
+    let p2 = screenToWorld(clientX, clientY);
+    if (targetId) p2 = portAnchorWorld(targetId, 'in') || p2;
+    return bezierD(pFixed.x, pFixed.y, p2.x, p2.y);
+  }
+  let p1 = screenToWorld(clientX, clientY);
+  if (targetId) p1 = portAnchorWorld(targetId, 'out') || p1;
+  return bezierD(p1.x, p1.y, pFixed.x, pFixed.y);
+}
+
+function probeWireAt(clientX, clientY, gOverride = null) {
+  const g = gOverride || active;
+  const out = { kind: 'idle', targetId: null, targetEl: null, verdict: null };
+  if (!g || g.type !== 'wire') return out;
+  const movedDist = Math.hypot(clientX - g.startClientX, clientY - g.startClientY);
+  if (movedDist > 28) {
+    const srcEl = findNodeEl(g.fromId);
+    if (srcEl) {
+      const r = srcEl.getBoundingClientRect();
+      if (clientX >= r.left + 10 && clientX <= r.right - 10 && clientY >= r.top + 10 && clientY <= r.bottom - 10) {
+        out.kind = 'self';
+        out.targetEl = srcEl;
+        out.verdict = actions.checkEdgeConnect(g.fromId, g.fromId);
+        return out;
+      }
+    }
+  }
+  const drop = findWireTarget(clientX, clientY, g.fromId);
+  const targetId = drop ? drop.targetId : null;
+  if (!targetId) {
+    out.kind = movedDist > MARQUEE_SLOP_PX ? 'blank_moved' : 'idle';
+    return out;
+  }
+  out.kind = 'target';
+  out.targetId = targetId;
+  out.targetEl = drop.targetEl || findNodeEl(targetId);
+  const from = g.portDir === 'out' ? g.fromId : targetId;
+  const to = g.portDir === 'out' ? targetId : g.fromId;
+  out.verdict = actions.checkEdgeConnect(from, to, { autoFlip: true });
+  return out;
 }
 
 // ── 手势开启 ──
@@ -1223,30 +1500,48 @@ function updateWirePreview(clientX, clientY) {
   if (!active || active.type !== 'wire') return;
   if (Math.hypot(clientX - active.startClientX, clientY - active.startClientY) > MARQUEE_SLOP_PX) active.moved = true;
 
-  const drop = findWireTarget(clientX, clientY, active.fromId);
-  const targetId = drop ? drop.targetId : null;
-  active.targetId = targetId;
-  const targetEl = targetId ? (drop.targetEl || findNodeEl(targetId)) : null;
-  setDropTarget(targetEl || null);
+  const probe = probeWireAt(clientX, clientY, active);
+  active.targetId = probe.targetId;
+  active.probe = probe;
 
-  let d = '';
-  const pFixed = portAnchorWorld(active.fromId, active.portDir) || active.startWorld;
-  if (active.portDir === 'out') {
-    // 预览端点与落线后的正式连线一致：源 out 圆心 → 目标 in 圆心
-    let p2 = screenToWorld(clientX, clientY);
-    if (targetId) p2 = portAnchorWorld(targetId, 'in') || p2;
-    d = bezierD(pFixed.x, pFixed.y, p2.x, p2.y);
-  } else {
-    // 从 in 圆点往回拉线：预览从目标 out 圆心流向当前 in 圆心，与正式连线方向一致
-    let p1 = screenToWorld(clientX, clientY);
-    if (targetId) p1 = portAnchorWorld(targetId, 'out') || p1;
-    d = bezierD(p1.x, p1.y, pFixed.x, pFixed.y);
+  const d = computeWirePathD(active, probe.targetId, clientX, clientY);
+  active.lastD = d;
+
+  let status = null;
+  let rejectKey = '';
+  let tipState = null;
+  if (probe.kind === 'self') {
+    status = 'bad';
+    rejectKey = 'self:' + active.fromId;
+    tipState = { tone: 'bad', title: '不能连给自己', sub: '把线拉到另一张卡片上' };
+  } else if (probe.kind === 'target' && probe.verdict) {
+    if (!probe.verdict.ok) {
+      status = 'bad';
+      rejectKey = probe.targetId + ':' + (probe.verdict.code || 'bad');
+      tipState = { tone: 'bad', title: probe.verdict.title, sub: probe.verdict.sub };
+    } else if (probe.verdict.flipped) {
+      status = 'flip';
+      tipState = { tone: 'flip', title: probe.verdict.title, sub: probe.verdict.sub };
+    } else {
+      status = 'ok';
+      tipState = { tone: 'ok', title: probe.verdict.title, sub: probe.verdict.sub || '' };
+    }
+  } else if (probe.kind === 'blank_moved') {
+    tipState = { tone: 'info', title: '松手在空白处：新建节点并连上', sub: '' };
   }
+
+  if (status) setDropTarget(probe.targetEl || null, status, rejectKey, active.portDir);
+  else setDropTarget(null);
+
   const tw = tempWireEl();
   if (tw) {
     tw.setAttribute('d', d);
     tw.classList.remove('hidden');
+    tw.classList.toggle('hb-temp-wire-bad', status === 'bad');
   }
+
+  if (active.moved && tipState) showWireTip(tipState, clientX, clientY);
+  else hideWireTip();
 }
 
 function openAddMenuAt(sx, sy, worldPos) {
@@ -1331,23 +1626,34 @@ function finishActive(e = null, cancelled = false) {
   }
 
   if (g.type === 'wire') {
-    clearWireVisual();
-    if (cancelled) return;
     const cx = e ? e.clientX : g.lastX;
     const cy = e ? e.clientY : g.lastY;
-    if (Math.hypot(cx - g.startClientX, cy - g.startClientY) < MARQUEE_SLOP_PX && !g.moved) return;
-    const drop = findWireTarget(cx, cy, g.fromId);
-    const targetId = drop ? drop.targetId : null;
-    if (targetId && targetId !== g.fromId) {
-      const from = g.portDir === 'out' ? g.fromId : targetId;
-      const to = g.portDir === 'out' ? targetId : g.fromId;
-      const edge = actions.addEdge(from, to);
+    const isClickOnly = Math.hypot(cx - g.startClientX, cy - g.startClientY) < MARQUEE_SLOP_PX && !g.moved;
+    const probe = !cancelled && !isClickOnly ? probeWireAt(cx, cy, g) : null;
+    clearWireVisual();
+    if (cancelled || isClickOnly || !probe) {
+      hideWireTip();
+      return;
+    }
+    if (probe.kind === 'target' && probe.targetId && probe.verdict && probe.verdict.ok) {
+      hideWireTip();
+      const edge = actions.addEdge(probe.verdict.fromId, probe.verdict.toId, { autoFlip: true });
       if (edge) {
         if (M.composer && typeof M.composer.refresh === 'function') M.composer.refresh();
         renderEdges();
       }
       return;
     }
+    if (probe.kind === 'self' || probe.kind === 'target') {
+      const retractD = probe.kind === 'self'
+        ? computeWirePathD(g, null, cx, cy)
+        : computeWirePathD(g, probe.targetId, cx, cy);
+      playWireRetract(retractD || g.lastD || '');
+      bounceRejectNode(probe.targetEl);
+      dismissWireTipWithAnim();
+      return;
+    }
+    hideWireTip();
     const wp = screenToWorld(cx, cy);
     openAddMenuAt(cx, cy, wp);
     return;
@@ -1532,7 +1838,9 @@ function onWindowPointerMove(e) {
     const dxW = (e.clientX - active.startX) / sc;
     const nw = Math.round(clamp(active.origW + dxW, 220, 560));
     let nh;
-    if (active.node.kind === 'text') {
+    if (active.node.kind === 'audio') {
+      nh = 216;
+    } else if (active.node.kind === 'text') {
       nh = Math.round(clamp((active.origH * nw) / Math.max(1, active.origW), 160, 900));
     } else {
       const sz = nodeSizeForRatio(active.node.ratio || 'auto', nw, active.node.kind);
@@ -1580,7 +1888,20 @@ function onWindowLostPointerCapture(e) {
 
 function onStagePointerDown(e) {
   if (active) return;
-  if (isModalOpen() || isOverlayTarget(e.target) || isEditingTarget(e.target)) return;
+  if (isModalOpen()) return;
+  const delBtn = e.target instanceof Element ? e.target.closest('[data-edge-del-btn]') : null;
+  if (delBtn) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const eid = delBtn.getAttribute('data-edge-del-btn');
+    if (eid) {
+      lastEdgeDeleteAt = performance.now();
+      actions.removeEdge(eid);
+    }
+    return;
+  }
+  if (isOverlayTarget(e.target) || isEditingTarget(e.target)) return;
   const nodeEl = e.target.closest('[data-node-id], .hb-node');
   const isPanMode = spaceDown || S.tool === 'hand' || e.button === 1 || e.button === 2;
 
@@ -1756,8 +2077,9 @@ function onStageWheel(e) {
 }
 
 function onStageDblClick(e) {
+  if (performance.now() - lastEdgeDeleteAt < 450) return;
   if (isModalOpen() || isOverlayTarget(e.target) || isEditingTarget(e.target)) return;
-  if (e.target.closest('[data-node-id], [data-edge-id], [data-nodrag], button, input, textarea, select, #emptyTemplates, .hb-template-card')) return;
+  if (e.target.closest('[data-node-id], [data-edge-id], [data-edge-del-btn], [data-nodrag], button, input, textarea, select, #emptyTemplates, .hb-template-card')) return;
   e.preventDefault();
   const wp = screenToWorld(e.clientX, e.clientY);
   openAddMenuAt(e.clientX, e.clientY, wp);
@@ -1797,17 +2119,18 @@ function openCanvasContextMenu(cx, cy, rawTarget) {
       showMenu({ x: cx, y: cy, width: 0, height: 0, point: true }, [
         { section: '连线操作' },
         {
+          label: '反转方向',
+          hint: '改成右边那张给左边这张当参考',
+          icon: 'refresh',
+          onClick: () => { actions.reverseEdge(hitEdge.id); },
+        },
+        {
           label: '断开这条连线',
           hint: '两边的卡片都保留，不再互传参考',
           icon: 'trash',
           danger: true,
           shortcut: 'Delete',
-          onClick: () => {
-            actions.removeEdge(hitEdge.id);
-            if (S.selEdge === hitEdge.id) S.selEdge = null;
-            renderEdges();
-            bus.emit(EV.SELECTION_CHANGED, { ids: Array.from(S.sel || []) });
-          },
+          onClick: () => { actions.removeEdge(hitEdge.id); },
         },
         { sep: true },
         { label: '看全所有节点', icon: 'fit', shortcut: 'F', onClick: () => fitView() },
@@ -1939,17 +2262,6 @@ function onKeyDown(e) {
     if (!active) updatePanCursor(false);
     return;
   }
-  if ((e.key === 'Delete' || e.key === 'Backspace') && !isEditingTarget(e.target) && !isModalOpen() && !isOverlayTarget(e.target) && !e.defaultPrevented) {
-    if (S.selEdge && S.doc && S.doc.edges.some((x) => x.id === S.selEdge)) {
-      e.preventDefault();
-      e.stopPropagation();
-      const delId = S.selEdge;
-      S.selEdge = null;
-      actions.removeEdge(delId);
-      renderEdges();
-      bus.emit(EV.SELECTION_CHANGED, { ids: Array.from(S.sel || []) });
-    }
-  }
 }
 
 function onKeyUp(e) {
@@ -1974,19 +2286,6 @@ function onViewChangedHandler(payload) {
   cancelViewAnimations();
   applyViewToDom();
   scheduleMinimap();
-}
-
-// main.js 的删除快捷键直接调 removeEdge，删完不发自选中变更；这里监测选中边被删后补发一次同步右侧详情
-function watchExternalEdgeRemoval() {
-  const curEdge = S.selEdge || null;
-  const removed = Boolean(lastKnownSelEdge && curEdge !== lastKnownSelEdge);
-  lastKnownSelEdge = curEdge;
-  if (!removed || edgeSelWatchBusy) return;
-  edgeSelWatchBusy = true;
-  queueMicrotask(() => {
-    edgeSelWatchBusy = false;
-    bus.emit(EV.SELECTION_CHANGED, { ids: Array.from(S.sel || []) });
-  });
 }
 
 export function initViewport() {
@@ -2045,7 +2344,6 @@ export function initViewport() {
   bus.on(EV.CANVAS_LOADED, () => {
     spaceDown = false;
     initialEdgesDrawn = false;
-    lastKnownSelEdge = S.selEdge || null;
     applyViewToDom();
     syncNodeSelClasses();
     renderEdges();
@@ -2056,11 +2354,9 @@ export function initViewport() {
     if (S.selEdge && S.doc && !S.doc.edges.some((e) => e.id === S.selEdge)) S.selEdge = null;
     renderEdges();
     scheduleMinimap();
-    watchExternalEdgeRemoval();
     scheduleEdgeSync();
   });
   bus.on(EV.SELECTION_CHANGED, () => {
-    lastKnownSelEdge = S.selEdge || null;
     syncNodeSelClasses();
     renderEdges();
     drawMinimap();

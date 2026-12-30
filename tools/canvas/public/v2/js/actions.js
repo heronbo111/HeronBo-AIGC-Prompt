@@ -1,14 +1,19 @@
 /* HeronBo 画布 v2 公共底座：动作层（节点/连线/保存/生成确认/任务/模板/AI） */
 import {
-  S, M, bus, EV, api, uid, clamp, esc, toast, openConfirm, closeAllModals, plainText, modelById, defaultModelFor, normalizeNodeParams, nodeSizeForRatio, getActiveAsset, nodeAssets, collectUpstreamRefs,
+  S, M, bus, EV, api, uid, clamp, esc, toast, openModal, openConfirm, icon, closeAllModals, plainText, modelById, defaultModelFor, normalizeNodeParams, nodeSizeForRatio, getActiveAsset, nodeAssets, collectUpstreamRefs,
 } from './core.js';
 import { UiPrefs } from './ui-prefs.js';
 
-const VALID_KINDS = new Set(['image', 'video', 'upload', 'text', 'subject']);
+const VALID_KINDS = new Set(['image', 'video', 'audio', 'upload', 'text', 'subject']);
 const ACTIVE_TASK_STATES = new Set(['queued', 'running', 'downloading']);
 
 let _saveTimer = null;
 let _saveChain = Promise.resolve();
+let _queuedFullSave = false;
+let _cleanEdges = [];
+let _cleanNodeIds = new Set();
+let _baseUpdatedAt = 0;
+let _docRev = 0;
 let _nodeDrafts = new Map(); // 每个节点的草稿暂存，切节点不丢未保存输入
 let _taskTimer = null;
 let _pollingBusy = false;
@@ -35,42 +40,55 @@ function normalizeAsset(a) {
 }
 
 export function normalizeNode(raw = {}) {
-  const kind = VALID_KINDS.has(raw.kind) ? raw.kind : 'image';
-  const params = (kind === 'image' || kind === 'video')
-    ? normalizeNodeParams({ ...(raw.params || {}), ...(raw.ratio && raw.ratio !== '1:1' && !raw.params?.ratio ? { ratio: raw.ratio } : {}) }, raw.kind === 'video' || kind === 'video' ? 'video' : 'image')
-    : { ...(raw.params || {}) };
-  const ratio = String(raw.ratio || params.ratio || 'auto');
-  const defaultSize = nodeSizeForRatio(ratio, Number(raw.w) || 320, kind);
-  const assets = (Array.isArray(raw.assets) ? raw.assets : []).map(normalizeAsset).filter(Boolean).slice(0, 24);
-  const activeAssetId = assets.some((a) => a.id === raw.activeAssetId) ? String(raw.activeAssetId) : (assets[0]?.id || '');
-  const isGen = kind === 'image' || kind === 'video';
+  const rawAssets = (Array.isArray(raw.assets) ? raw.assets : []).map(normalizeAsset).filter(Boolean).slice(0, 24);
+  const hasImageAsset = rawAssets.some((a) => a.kind === 'image');
+  const hasVideoAsset = rawAssets.some((a) => a.kind === 'video');
+  const firstAudio = rawAssets.find((a) => a.kind === 'audio');
+  let kind = VALID_KINDS.has(raw.kind) ? raw.kind : 'image';
+  // 旧画布把音频塞进了图片卡：里面没有图片或视频时自动纠正为音频卡
+  if (kind !== 'audio' && kind !== 'text' && kind !== 'video' && firstAudio && !hasImageAsset && !hasVideoAsset) {
+    kind = 'audio';
+  }
+  const isAudio = kind === 'audio';
+  const params = isAudio
+    ? { ratio: 'auto' }
+    : (kind === 'image' || kind === 'video')
+      ? normalizeNodeParams({ ...(raw.params || {}), ...(raw.ratio && raw.ratio !== '1:1' && !raw.params?.ratio ? { ratio: raw.ratio } : {}) }, kind === 'video' ? 'video' : 'image')
+      : { ...(raw.params || {}) };
+  const ratio = isAudio ? 'auto' : String(raw.ratio || params.ratio || 'auto');
+  const defaultSize = isAudio ? { w: 340, h: 216 } : nodeSizeForRatio(ratio, Number(raw.w) || 320, kind);
+  const assets = isAudio ? (firstAudio ? [firstAudio] : rawAssets.filter((a) => a.kind === 'audio')) : rawAssets;
+  const activeAssetId = isAudio
+    ? (assets[0]?.id || '')
+    : (assets.some((a) => a.id === raw.activeAssetId) ? String(raw.activeAssetId) : (assets[0]?.id || ''));
   return {
     id: String(raw.id || uid('n')),
     kind,
     title: String(raw.title || defaultTitleFor(kind)).slice(0, 60),
     x: Math.round(Number(raw.x) || 0),
     y: Math.round(Number(raw.y) || 0),
-    w: Math.round(clamp(Number(raw.w) || defaultSize.w, 220, 560)),
-    h: Math.round(clamp(Number(raw.h) || defaultSize.h, 160, 900)),
+    w: isAudio ? Math.round(clamp(Number(raw.w) || defaultSize.w, 280, 560)) : Math.round(clamp(Number(raw.w) || defaultSize.w, 220, 560)),
+    h: isAudio ? Math.round(clamp(Number(raw.h) || defaultSize.h, 176, 300)) : Math.round(clamp(Number(raw.h) || defaultSize.h, 160, 900)),
     prompt: String(raw.prompt || '').slice(0, 8000),
     text: String(raw.text || '').slice(0, 8000),
     ratio,
     params,
     assets,
     activeAssetId,
-    subjectIds: Array.isArray(raw.subjectIds) ? raw.subjectIds.map(String).slice(0, 6) : [],
-    subjectId: String(raw.subjectId || ''),
-    status: ['idle', 'queued', 'running', 'error', 'done'].includes(raw.status) ? raw.status : 'idle',
+    subjectIds: isAudio ? [] : (Array.isArray(raw.subjectIds) ? raw.subjectIds.map(String).slice(0, 6) : []),
+    subjectId: isAudio ? '' : String(raw.subjectId || ''),
+    status: isAudio ? (assets.length ? 'done' : 'idle') : (['idle', 'queued', 'running', 'error', 'done'].includes(raw.status) ? raw.status : 'idle'),
     statusText: plainText(String(raw.statusText || '')),
+    usageCostText: String(raw.usageCostText || '').slice(0, 120),
     builtinItemId: String(raw.builtinItemId || ''),
     tool: String(raw.tool || ''),
     projectTag: String(raw.projectTag || ''),
-    ...(isGen ? {} : {}),
   };
 }
 
 function defaultTitleFor(kind) {
   if (kind === 'video') return '视频节点';
+  if (kind === 'audio') return '音频素材';
   if (kind === 'text') return '文本便签';
   if (kind === 'subject') return '角色主体';
   if (kind === 'upload') return '上传素材';
@@ -205,34 +223,74 @@ export async function refreshCanvases() {
   return S.canvases;
 }
 
+function _edgeSig(e) {
+  return `${e.from}->${e.to}`;
+}
+
+function _setCleanBaseline(edges, nodes) {
+  _cleanEdges = (Array.isArray(edges) ? edges : [])
+    .filter((e) => e && e.from && e.to)
+    .map((e) => ({ id: String(e.id || ''), from: String(e.from), to: String(e.to) }));
+  _cleanNodeIds = new Set((Array.isArray(nodes) ? nodes : []).filter(Boolean).map((n) => String(n.id)));
+}
+
+/* 三路合并连线：本地改动优先；上次同步过而本地现在没有的边说明是本地刚删的，远端还没收到删除，不能复活；远端新增的边照常合进来 */
+function _mergeEdgesThreeWay(localEdges, remoteEdges, validNodeIds = null) {
+  const merged = (Array.isArray(localEdges) ? localEdges : [])
+    .filter((e) => e && e.id && e.from && e.to)
+    .map((e) => ({ id: String(e.id), from: String(e.from), to: String(e.to) }));
+  const seen = new Set(merged.map(_edgeSig));
+  const baseSigs = new Set(_cleanEdges.map(_edgeSig));
+  for (const re of (Array.isArray(remoteEdges) ? remoteEdges : [])) {
+    if (!re || !re.id || !re.from || !re.to) continue;
+    const sig = _edgeSig(re);
+    if (seen.has(sig) || baseSigs.has(sig)) continue;
+    merged.push({ id: String(re.id), from: String(re.from), to: String(re.to) });
+    seen.add(sig);
+  }
+  return validNodeIds ? merged.filter((e) => validNodeIds.has(e.from) && validNodeIds.has(e.to)) : merged;
+}
+
+function _hasLocalUnsaved() {
+  return Boolean(S.saveState === 'dirty' || S.saveState === 'saving' || _queuedFullSave || _saveTimer);
+}
+
 async function _syncDocFromServer({ keepView = true, emitLoad = false } = {}) {
   if (!S.doc?.id) return;
   const data = await api('/api/canvases/' + encodeURIComponent(S.doc.id));
   const remote = data.canvas;
   if (!remote) return;
   const localNodesMap = new Map((S.doc.nodes || []).map((n) => [n.id, n]));
-  const isDirty = S.saveState === 'dirty' || S.saveState === 'saving';
-  const mergedNodes = (remote.nodes || []).map((rn) => {
+  const isDirty = _hasLocalUnsaved();
+  const mergedNodes = [];
+  for (const rn of (remote.nodes || [])) {
+    if (isDirty && _cleanNodeIds.has(String(rn?.id)) && !localNodesMap.has(String(rn?.id))) continue;
     const nn = normalizeNode(rn);
     const ln = localNodesMap.get(nn.id);
     if (ln && isDirty) {
-      // 本地还没存盘的位置/文案改动优先保留，只取服务端同步回来的素材与状态
-      return { ...ln, assets: nn.assets, activeAssetId: nn.activeAssetId, status: nn.status, statusText: nn.statusText };
+      mergedNodes.push({ ...ln, assets: nn.assets, activeAssetId: nn.activeAssetId, status: nn.status, statusText: nn.statusText });
+    } else {
+      mergedNodes.push(nn);
     }
-    return nn;
-  });
+  }
   const remoteIds = new Set(mergedNodes.map((n) => n.id));
   if (isDirty) {
     for (const ln of S.doc.nodes || []) if (!remoteIds.has(ln.id)) mergedNodes.push(ln);
   }
+  const mergedNodeIds = new Set(mergedNodes.map((n) => n.id));
+  const mergedEdges = _mergeEdgesThreeWay(S.doc.edges, remote.edges, mergedNodeIds);
   S.doc = {
     ...S.doc,
     ...remote,
     title: remote.title || S.doc.title,
     nodes: mergedNodes,
-    edges: Array.isArray(remote.edges) ? remote.edges : S.doc.edges,
-    updatedAt: remote.updatedAt || S.doc.updatedAt,
+    edges: mergedEdges,
+    updatedAt: !isDirty && remote.updatedAt ? remote.updatedAt : S.doc.updatedAt,
   };
+  if (!isDirty) {
+    _setCleanBaseline(mergedEdges, mergedNodes);
+    _baseUpdatedAt = Number(remote.updatedAt) || _baseUpdatedAt;
+  }
   if (!keepView) {
     S.view = { ...(remote.viewport || S.view) };
   }
@@ -245,9 +303,8 @@ export async function syncDocFromServer(opts = {}) {
 
 export async function openCanvas(canvasId, opts = {}) {
   if (!canvasId) return null;
-  if (S.doc && S.doc.id !== canvasId && (S.saveState === 'dirty' || _saveTimer)) {
-    clearTimeout(_saveTimer);
-    _saveTimer = null;
+  if (S.doc && opts.skipFlush !== true && _hasLocalUnsaved()) {
+    if (_saveTimer) { clearTimeout(_saveTimer); _saveTimer = null; }
     await saveNow().catch(() => {});
   }
   _flushActiveDraft();
@@ -261,6 +318,8 @@ export async function openCanvas(canvasId, opts = {}) {
     edges: Array.isArray(canvas.edges) ? canvas.edges : [],
     viewport: canvas.viewport && Number.isFinite(Number(canvas.viewport.scale)) ? canvas.viewport : null,
   };
+  _setCleanBaseline(S.doc.edges, nodes);
+  _baseUpdatedAt = Number(canvas.updatedAt) || Date.now();
   S.sel = new Set();
   S.selEdge = null;
   S.history = [];
@@ -297,6 +356,7 @@ export async function openCanvas(canvasId, opts = {}) {
   refreshSubjects().catch(() => {});
   refreshAssets().catch(() => {});
   startTaskPolling();
+  rememberProjectCanvas();
   return S.doc;
 }
 
@@ -312,22 +372,30 @@ export async function createCanvas(title = '未命名画布', meta = {}) {
   return canvas;
 }
 
-export async function renameCanvas(title) {
-  if (!S.doc) return;
+export async function renameCanvas(title, canvasId) {
+  const targetId = canvasId || (S.doc && S.doc.id);
+  if (!targetId) return;
   const clean = String(title || '').trim().slice(0, 60) || '未命名画布';
-  S.doc.title = clean;
-  document.title = clean + ' · HeronBo 画布';
-  markDirty();
-  await saveNow().catch(() => {});
-  refreshCanvases().catch(() => {});
+  if (!S.doc || S.doc.id === targetId) {
+    S.doc.title = clean;
+    document.title = clean + ' · HeronBo 画布';
+    markDirty();
+    await saveNow().catch(() => {});
+  } else {
+    await api('/api/canvases/' + encodeURIComponent(targetId), { method: 'PUT', body: { title: clean } });
+  }
+  await refreshCanvases().catch(() => {});
+  bus.emit(EV.CANVAS_META_CHANGED, { id: targetId });
 }
 
 export async function deleteCanvas(canvasId) {
   const id = canvasId || S.doc?.id;
   if (!id) return false;
+  const known = (S.canvases || []).find((c) => c.id === id);
+  const label = (S.doc && S.doc.id === id) ? S.doc.title : (known ? known.title : '这张画布');
   const ok = await openConfirm({
     title: '删掉这张画布？',
-    summaryRows: [['要删的画布', (S.doc && S.doc.id === id) ? S.doc.title : '选中的画布']],
+    summaryRows: [['要删的画布', label]],
     note: '只会删掉这张画布的卡片和连线布局，已经生成好的图片和视频还留在素材库里。',
     confirmText: '删除画布',
     cancelText: '留着',
@@ -339,6 +407,7 @@ export async function deleteCanvas(canvasId) {
     if (S.canvases.length) await openCanvas(S.canvases[0].id);
     else await createCanvas('我的第一张画布');
   }
+  bus.emit(EV.CANVAS_META_CHANGED, { id });
   toast('画布已删掉', 'ok');
   return true;
 }
@@ -349,7 +418,11 @@ export async function duplicateCanvas(canvasId) {
   let src;
   if (S.doc && S.doc.id === id) src = JSON.parse(JSON.stringify({ ...S.doc, nodes: S.doc.nodes, edges: S.doc.edges }));
   else src = (await api('/api/canvases/' + encodeURIComponent(id))).canvas;
-  const created = await api('/api/canvases', { method: 'POST', body: { title: (src.title || '画布') + ' 副本' } });
+  const body = { title: (src.title || '画布') + ' 副本' };
+  if (src.projectId) body.projectId = src.projectId;
+  if (src.projectName) body.projectName = src.projectName;
+  if (src.version !== undefined && src.version !== null) body.version = src.version;
+  const created = await api('/api/canvases', { method: 'POST', body });
   const newId = created.canvas.id;
   const idMap = new Map();
   const nodes = (src.nodes || []).map((n) => {
@@ -367,9 +440,7 @@ export async function duplicateCanvas(canvasId) {
   return newId;
 }
 
-export function markDirty() {
-  if (!S.doc) return;
-  setSaveState('dirty');
+function _scheduleSaveTimer(delay = 900) {
   if (_saveTimer) clearTimeout(_saveTimer);
   _saveTimer = setTimeout(() => {
     _saveTimer = null;
@@ -377,72 +448,119 @@ export function markDirty() {
       setSaveState('error');
       toast('自动保存没成功：' + plainText(err.message || ''), 'bad');
     });
-  }, 900);
+  }, delay);
+}
+
+export function markDirty() {
+  if (!S.doc) return;
+  _docRev++;
+  setSaveState('dirty');
+  _scheduleSaveTimer(900);
+}
+
+function _buildSavePayload(docId) {
+  const nodes = (S.doc.nodes || []).map((n) => ({
+    ...n,
+    ratio: n.kind === 'audio' ? 'auto' : (n.ratio || n.params?.ratio || 'auto'),
+    params: n.kind === 'audio' ? { ratio: 'auto' } : { ...(n.params || {}), ratio: n.params?.ratio || n.ratio || 'auto' },
+    activeAssetId: n.activeAssetId || nodeAssets(n)[0]?.id || '',
+  }));
+  const edges = (S.doc.edges || [])
+    .filter((e) => e && e.id && e.from && e.to)
+    .map((e) => ({ id: String(e.id), from: String(e.from), to: String(e.to) }));
+  return {
+    title: S.doc.title,
+    nodes,
+    edges,
+    viewport: { ...S.view },
+    baseUpdatedAt: _baseUpdatedAt || Number(S.doc.updatedAt) || 0,
+  };
+}
+
+function _afterSaveSucceeded(sentPayload, res, sentRev) {
+  const nowTs = Number(res && res.updatedAt) || Date.now();
+  _baseUpdatedAt = nowTs;
+  _setCleanBaseline(sentPayload.edges, sentPayload.nodes);
+  if (S.doc) S.doc.updatedAt = nowTs;
+  if (_docRev === sentRev) {
+    setSaveState('saved');
+  } else {
+    // 保存途中本地又有改动：保持 dirty 并补排保存，绝不漏存新改动
+    setSaveState('dirty');
+    _scheduleSaveTimer(350);
+  }
 }
 
 export function saveNow({ onlyViewport = false } = {}) {
   if (!S.doc) return Promise.resolve();
-  if (onlyViewport && S.saveState !== 'dirty') {
+  if (onlyViewport && S.saveState !== 'dirty' && !_queuedFullSave && !_saveTimer) {
     const docId = S.doc.id;
-    _saveChain = _saveChain.then(async () => {
+    _saveChain = _saveChain.catch(() => {}).then(async () => {
       try {
         const res = await api('/api/canvases/' + encodeURIComponent(docId), { method: 'PUT', body: { viewport: { ...S.view } } });
-        if (res && res.updatedAt && S.doc && S.doc.id === docId) S.doc.updatedAt = res.updatedAt;
+        if (res && res.updatedAt) _baseUpdatedAt = Number(res.updatedAt) || _baseUpdatedAt;
       } catch {}
     });
     return _saveChain;
   }
+  // 队列里已有一个全量保存未执行完时直接复用，轮到它跑时会抓最新状态，绝不把入队时的旧快照再写一遍
+  if (_queuedFullSave) return _saveChain;
+  _queuedFullSave = true;
   if (_saveTimer) { clearTimeout(_saveTimer); _saveTimer = null; }
   const docId = S.doc.id;
-  const payload = {
-    title: S.doc.title,
-    nodes: S.doc.nodes.map((n) => ({
-      ...n,
-      ratio: n.ratio || n.params?.ratio || 'auto',
-      params: { ...(n.params || {}), ratio: n.params?.ratio || n.ratio || 'auto' },
-      activeAssetId: n.activeAssetId || nodeAssets(n)[0]?.id || '',
-    })),
-    edges: S.doc.edges,
-    viewport: { ...S.view },
-    baseUpdatedAt: Number(S.doc.updatedAt) || 0,
-  };
   setSaveState('saving');
-  // 上一次保存失败不能让链条停在 rejected，否则后面每次保存都直接跳过、界面一直卡在「保存中」
-  _saveChain = _saveChain.catch(() => {}).then(async () => {
-    if (!S.doc || S.doc.id !== docId) return;
+  const runTask = _saveChain.catch(() => {}).then(async () => {
     try {
-      const res = await api('/api/canvases/' + encodeURIComponent(docId), { method: 'PUT', body: payload });
-      if (S.doc && S.doc.id === docId) {
-        S.doc.updatedAt = res.updatedAt || Date.now();
-        setSaveState('saved');
+      if (!S.doc || S.doc.id !== docId) return;
+      const payload = _buildSavePayload(docId);
+      const sentRev = _docRev;
+      try {
+        const res = await api('/api/canvases/' + encodeURIComponent(docId), { method: 'PUT', body: payload });
+        if (S.doc && S.doc.id === docId) _afterSaveSucceeded(payload, res, sentRev);
+      } catch (err) {
+        if (err && err.status === 409 && S.doc && S.doc.id === docId) {
+          // 别处先改了画布：拉最新内容跟本地改动做合并后再发，不拿旧快照盖掉本地刚删的线
+          const fresh = await api('/api/canvases/' + encodeURIComponent(docId));
+          const fc = fresh && fresh.canvas;
+          if (fc) {
+            const localMap = new Map((S.doc.nodes || []).map((n) => [n.id, n]));
+            const mergedNodes = (fc.nodes || []).map((rn) => {
+              const nn = normalizeNode(rn);
+              const ln = localMap.get(nn.id);
+              return ln ? { ...ln, assets: nn.assets, activeAssetId: nn.activeAssetId, status: nn.status, statusText: nn.statusText } : nn;
+            });
+            const rIds = new Set(mergedNodes.map((n) => n.id));
+            for (const ln of (S.doc.nodes || [])) if (!rIds.has(ln.id) && !_cleanNodeIds.has(String(ln.id))) mergedNodes.push(ln);
+            const mIds = new Set(mergedNodes.map((n) => n.id));
+            S.doc.nodes = mergedNodes;
+            S.doc.edges = _mergeEdgesThreeWay(S.doc.edges, fc.edges, mIds);
+            _baseUpdatedAt = Number(fc.updatedAt) || Date.now();
+            const payload2 = _buildSavePayload(docId);
+            const sentRev2 = _docRev;
+            const res2 = await api('/api/canvases/' + encodeURIComponent(docId), { method: 'PUT', body: payload2 });
+            _afterSaveSucceeded(payload2, res2, sentRev2);
+            bus.emit(EV.CANVAS_CHANGED, { structural: true });
+          }
+          return;
+        }
+        throw err;
       }
     } catch (err) {
-      if (err.status === 409 && S.doc && S.doc.id === docId) {
-        // 别处更新过磁盘：拉最新时间戳后合入一次，不丢本地改动
-        try {
-          const fresh = await api('/api/canvases/' + encodeURIComponent(docId));
-          payload.baseUpdatedAt = Number(fresh.canvas?.updatedAt) || 0;
-          const res2 = await api('/api/canvases/' + encodeURIComponent(docId), { method: 'PUT', body: payload });
-          S.doc.updatedAt = res2.updatedAt || Date.now();
-          setSaveState('saved');
-          return;
-        } catch (err2) {
-          setSaveState('error');
-          throw err2;
-        }
-      }
       setSaveState('error');
       throw err;
+    } finally {
+      _queuedFullSave = false;
     }
   });
-  return _saveChain.catch((err) => { throw err; });
+  _saveChain = runTask.catch(() => {});
+  return runTask;
 }
 
 window.addEventListener('beforeunload', () => {
   if (S.doc && S.saveState === 'dirty' && TOKEN_PLACEHOLDER_OK()) {
     try {
       const u = apiUrlLocal('/api/canvases/' + S.doc.id);
-      const blob = new Blob([JSON.stringify({ title: S.doc.title, nodes: S.doc.nodes, edges: S.doc.edges, viewport: S.view, baseUpdatedAt: S.doc.updatedAt || 0 })], { type: 'application/json' });
+      const blob = new Blob([JSON.stringify({ title: S.doc.title, nodes: S.doc.nodes, edges: S.doc.edges, viewport: S.view, baseUpdatedAt: _baseUpdatedAt || S.doc.updatedAt || 0 })], { type: 'application/json' });
       if (navigator.sendBeacon) {
         // sendBeacon 不支持自定义 header，走隐藏 fetch keepalive 带 token
         fetch(u, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'x-canvas-token': S.token }, body: blob, keepalive: true }).catch(() => {});
@@ -594,12 +712,12 @@ export function addNode(kindOrPartial = 'image', opts = {}) {
   const { history: _hist, ...cleanOpts } = opts;
   const partial = typeof kindOrPartial === 'string' ? { ...cleanOpts, kind: kindOrPartial } : { ...kindOrPartial, ...cleanOpts };
   let kind = VALID_KINDS.has(partial.kind) ? partial.kind : 'image';
-  if (partial.params && partial.params.model) {
+  if (kind !== 'audio' && partial.params && partial.params.model) {
     const m = modelById(partial.params.model);
     if (m && m.kind) kind = m.kind === 'video' ? 'video' : 'image';
   }
-  const ratio = partial.ratio || partial.params?.ratio || (kind === 'video' ? '9:16' : 'auto');
-  const size = nodeSizeForRatio(ratio, partial.w || 320, kind);
+  const ratio = kind === 'audio' ? 'auto' : (partial.ratio || partial.params?.ratio || (kind === 'video' ? '9:16' : 'auto'));
+  const size = kind === 'audio' ? { w: 340, h: 216 } : nodeSizeForRatio(ratio, partial.w || 320, kind);
   const nodeW = partial.w || size.w;
   const nodeH = partial.h || size.h;
   const explicitXY = partial.x !== undefined && partial.y !== undefined;
@@ -771,33 +889,164 @@ export function pasteCopiedNodes() {
   return copies;
 }
 
-export function addEdge(fromId, toId) {
-  if (!S.doc || !fromId || !toId || fromId === toId) return null;
-  const fromNode = S.doc.nodes.find((n) => n.id === fromId);
-  const toNode = S.doc.nodes.find((n) => n.id === toId);
-  if (!fromNode || !toNode) return null;
-  const dup = S.doc.edges.find((e) => e.from === fromId && e.to === toId);
-  if (dup) {
-    toast('这两个节点已经连着线了');
-    return dup;
+/* 节点连线时对外提供的参考类型：图片类节点提供图片，视频节点提供视频，音频节点提供音频 */
+function _edgeNodeKind(node) {
+  if (!node) return 'image';
+  if (node.kind === 'audio') return 'audio';
+  if (node.kind === 'text') return 'text';
+  if (node.kind === 'video') return 'video';
+  return 'image';
+}
+
+function _checkEdgeDirection(fromNode, toNode) {
+  if (fromNode.id === toNode.id) {
+    return { ok: false, code: 'self', title: '不能连给自己', sub: '把线拉到另一张卡片上', msg: '不能连给自己，把线拉到另一张卡片上吧' };
   }
-  // 防止连成环路
+  const fk = _edgeNodeKind(fromNode);
+  const tk = _edgeNodeKind(toNode);
+  if (tk === 'audio') {
+    return { ok: false, code: 'to_audio', title: '音频卡不用往里连线', sub: '它是素材源头，拉它右边的圆点连出去', msg: '音频卡是素材源头，不用往里连线' };
+  }
+  if (fk === 'audio') {
+    if (tk === 'video') return { ok: true };
+    if (tk === 'image') {
+      return { ok: false, code: 'audio_to_image', title: '图片生成用不上音频', sub: '声音要连给视频卡才能当参考', msg: '图片生成用不上音频；把这条线连到视频卡上。' };
+    }
+    return { ok: false, code: 'audio_to_other', title: '这张卡不接音频', sub: '把音频连给视频卡', msg: '这张卡不支持接音频，请把线连给视频卡。' };
+  }
+  if (fk === 'video' && tk === 'image') {
+    return { ok: false, canFlip: true, code: 'video_to_image', title: '图片卡不吃视频参考', sub: '反过来连：从图片卡右边拉到视频卡', msg: '图片生成不吃视频参考' };
+  }
+  return { ok: true };
+}
+
+function _edgeWouldCycle(fromId, toId, ignoreEdgeId = '') {
+  const edges = (S.doc?.edges || []).filter((e) => e && e.id !== ignoreEdgeId);
   const reaches = (cur, target, visited = new Set()) => {
     if (cur === target) return true;
     if (visited.has(cur)) return false;
     visited.add(cur);
-    return S.doc.edges.filter((e) => e.from === cur).some((e) => reaches(e.to, target, visited));
+    return edges.filter((e) => e.from === cur).some((e) => reaches(e.to, target, visited));
   };
-  if (reaches(toId, fromId)) {
-    toast('这条线会绕成一圈，参考关系只能从前面的节点流向后一个节点', 'bad');
+  return reaches(toId, fromId);
+}
+
+function _shortNodeTitle(node, fallback) {
+  const t = String(node?.title || '').trim() || fallback;
+  return t.length > 10 ? t.slice(0, 10) + '…' : t;
+}
+
+/* 连线唯一预检入口：拖拽预览和 addEdge 共用同一套规则，纯函数不弹提示也不改数据 */
+export function checkEdgeConnect(fromId, toId, opts = {}) {
+  const autoFlip = opts.autoFlip !== false;
+  const findNode = (id) => (S.doc?.nodes || []).find((n) => n.id === id) || null;
+  const resultFail = (code, title, sub, msg, extra = {}) => ({
+    ok: false, code, title, sub, msg: msg || (sub ? `${title}：${sub}` : title), ...extra,
+  });
+
+  if (!S.doc || !fromId || !toId) {
+    return resultFail('missing', '没找到这张卡', '把线拉到画布上的卡片上再松开', '没找到要连接的卡片');
+  }
+  const fromNode = findNode(fromId);
+  const toNode = findNode(toId);
+  if (!fromNode || !toNode) {
+    return resultFail('missing', '没找到这张卡', '把线拉到画布上的卡片上再松开', '没找到要连接的卡片');
+  }
+
+  const checkFinal = (fId, tId, flipped) => {
+    const fN = findNode(fId);
+    const tN = findNode(tId);
+    const dup = (S.doc.edges || []).find((e) => e.from === fId && e.to === tId);
+    if (dup) {
+      return resultFail('duplicate', '这两张卡已经连过了', '想断开点连线中点的 ×，或选中按退格', '这两个节点已经连着线了，不用重复连接', {
+        fromId: fId, toId: tId, flipped: Boolean(flipped), edgeId: dup.id,
+      });
+    }
+    if (_edgeWouldCycle(fId, tId)) {
+      const fName = _shortNodeTitle(fN, '这张卡');
+      const tName = _shortNodeTitle(tN, '那张卡');
+      return resultFail(
+        'cycle',
+        '下游不能倒连上游',
+        `「${tName}」已经是「${fName}」的下游，倒连回去会绕成死循环`,
+        '下游不能倒连上游：参考要从前面的卡流向后一张卡，倒连会绕成死循环',
+        { fromId: fId, toId: tId, flipped: Boolean(flipped) },
+      );
+    }
+    return {
+      ok: true,
+      code: 'ok',
+      fromId: fId,
+      toId: tId,
+      flipped: Boolean(flipped),
+      title: flipped ? '松手自动反过来连' : '松手连上参考',
+      sub: flipped ? `${_shortNodeTitle(fN, '上游')} → ${_shortNodeTitle(tN, '下游')}（参考顺流方向）` : '',
+      msg: '',
+    };
+  };
+
+  const dir = _checkEdgeDirection(fromNode, toNode);
+  if (dir.ok) return checkFinal(fromId, toId, false);
+
+  if (dir.canFlip && autoFlip) {
+    const revDir = _checkEdgeDirection(toNode, fromNode);
+    if (revDir.ok) {
+      return checkFinal(toId, fromId, true);
+    }
+  }
+  return resultFail(dir.code || 'type', dir.title || '这样连不行', dir.sub || '', dir.msg || dir.title, {
+    fromId, toId, flipped: false, canFlip: Boolean(dir.canFlip),
+  });
+}
+
+/* 连线：方向理顺为「上游参考卡 -> 下游产出卡」，视频不能给图片当参考 */
+export function addEdge(fromId, toId, opts = {}) {
+  if (!S.doc || !fromId || !toId || fromId === toId) return null;
+  const res = checkEdgeConnect(fromId, toId, opts);
+  if (!res.ok) {
+    if (opts.silent !== true) toast(res.msg || res.title || '这条连线不符合参考规则，没连上', 'bad', 3600);
     return null;
   }
   pushHistory();
-  const edge = { id: uid('e'), from: String(fromId), to: String(toId) };
+  const edge = { id: uid('e'), from: String(res.fromId), to: String(res.toId) };
   S.doc.edges.push(edge);
   markDirty();
   bus.emit(EV.CANVAS_CHANGED, { structural: true });
+  if (res.flipped) {
+    toast('已帮你反过来连：图片给视频当参考（箭头指向收参考的卡）', 'ok', 3600);
+  }
   return edge;
+}
+
+export function reverseEdge(edgeId) {
+  if (!S.doc || !edgeId) return false;
+  const idx = S.doc.edges.findIndex((e) => e.id === edgeId);
+  if (idx < 0) return false;
+  const e = S.doc.edges[idx];
+  const newFromNode = S.doc.nodes.find((n) => n.id === e.to);
+  const newToNode = S.doc.nodes.find((n) => n.id === e.from);
+  if (!newFromNode || !newToNode) return false;
+  const check = _checkEdgeDirection(newFromNode, newToNode);
+  if (!check.ok) {
+    toast(check.msg || '这两个卡片不适合反过来连', 'bad', 3600);
+    return false;
+  }
+  if (S.doc.edges.some((x) => x.id !== edgeId && x.from === newFromNode.id && x.to === newToNode.id)) {
+    toast('反方向已经有一条连线了，直接断开多余的那条就行', 'bad', 3200);
+    return false;
+  }
+  if (_edgeWouldCycle(newFromNode.id, newToNode.id, edgeId)) {
+    toast('反转后会绕成一圈参考关系，先断开其它相连的线再反转', 'bad', 3200);
+    return false;
+  }
+  pushHistory();
+  S.doc.edges[idx] = { ...e, from: newFromNode.id, to: newToNode.id };
+  markDirty();
+  bus.emit(EV.CANVAS_CHANGED, { structural: true });
+  bus.emit(EV.SELECTION_CHANGED, { ids: Array.from(S.sel || []), edgeId });
+  saveNow().catch(() => {});
+  toast(`已反转方向：「${plainText(newFromNode.title || '这张卡')}」给「${plainText(newToNode.title || '那张卡')}」当参考`, 'ok', 2800);
+  return true;
 }
 
 export function removeEdge(edgeId) {
@@ -810,6 +1059,9 @@ export function removeEdge(edgeId) {
   if (S.selEdge === edgeId) S.selEdge = null;
   markDirty();
   bus.emit(EV.CANVAS_CHANGED, { structural: true });
+  bus.emit(EV.SELECTION_CHANGED, { ids: Array.from(S.sel || []), edgeId: S.selEdge || null });
+  // 连线删除不等防抖，立刻排入串行保存队列，缩短被其它同步打岔的窗口
+  saveNow().catch((err) => toast('连线改动保存没成功：' + plainText(err.message || ''), 'bad'));
 }
 
 /* ── 上传素材 ── */
@@ -886,10 +1138,10 @@ export async function uploadFiles(files, opts = {}) {
       const asset = assetRes.asset || assetRes;
       uploadedAssets.push(asset);
       if (createNodes && S.doc) {
-        const kind = asset.kind === 'video' ? 'video' : 'image';
-        const ratio = meta.w && meta.h ? `${meta.w}:${meta.h}` : 'auto';
-        const w = asset.kind === 'video' ? 280 : 300;
-        const h = meta.w && meta.h ? Math.round(w * meta.h / meta.w) : 360;
+        const kind = asset.kind === 'video' ? 'video' : (asset.kind === 'audio' ? 'audio' : 'image');
+        const ratio = kind === 'audio' ? 'auto' : (meta.w && meta.h ? `${meta.w}:${meta.h}` : 'auto');
+        const w = kind === 'audio' ? 340 : (kind === 'video' ? 280 : 300);
+        const h = kind === 'audio' ? 216 : (meta.w && meta.h ? Math.round(w * meta.h / meta.w) : 360);
         const col = idx % Math.max(1, Math.min(cols, 4));
         const row = Math.floor(idx / Math.max(1, Math.min(cols, 4)));
         const node = addNode(kind, {
@@ -897,17 +1149,14 @@ export async function uploadFiles(files, opts = {}) {
           x: Math.round(basePos.x + col * 340),
           y: Math.round(basePos.y + row * 520),
           w,
-          h: clamp(h, 200, 620),
-          ratio: 'auto',
+          h: kind === 'audio' ? 216 : clamp(h, 200, 620),
+          ratio,
           assets: [asset],
           activeAssetId: asset.id,
           status: 'done',
           statusText: '已上传',
         });
-        if (node) {
-          // 上传素材节点用 image/video 卡片样式展示，便于直接当参考连线
-          createdNodes.push(node);
-        }
+        if (node) createdNodes.push(node);
       }
       idx++;
     } catch (err) {
@@ -915,13 +1164,76 @@ export async function uploadFiles(files, opts = {}) {
     }
   }
   if (uploadedAssets.length) refreshAssets().catch(() => {});
+  const needCoverIds = uploadedAssets.filter((a) => a && a.kind === 'video' && !a.coverId).map((a) => a.id);
+  if (needCoverIds.length) scheduleVideoCoverSync(needCoverIds);
   if (createdNodes.length) toast(`已放上画布 ${createdNodes.length} 个素材`, 'ok');
   return createNodes ? createdNodes : uploadedAssets;
+}
+
+function scheduleVideoCoverSync(assetIds) {
+  const pending = new Set(assetIds.filter(Boolean));
+  if (!pending.size) return;
+  const delays = [1400, 2800, 5200, 9000];
+  delays.forEach((delay) => {
+    setTimeout(async () => {
+      if (!pending.size || !S.doc) return;
+      try {
+        const data = await api('/api/media');
+        const all = Array.isArray(data.assets) ? data.assets : [];
+        const byId = new Map(all.map((a) => [a.id, a]));
+        let changed = false;
+        for (const n of S.doc.nodes || []) {
+          if (!Array.isArray(n.assets)) continue;
+          n.assets = n.assets.map((ref) => {
+            if (!ref || !pending.has(ref.id)) return ref;
+            const fresh = byId.get(ref.id);
+            if (!fresh) return ref;
+            if (fresh.coverId || fresh.duration || fresh.w) {
+              const nextRef = { ...ref, ...fresh };
+              if (fresh.coverId) pending.delete(ref.id);
+              changed = true;
+              return nextRef;
+            }
+            return ref;
+          });
+        }
+        if (changed) {
+          if (Array.isArray(S.allAssets)) {
+            S.allAssets = S.allAssets.map((a) => (a && byId.has(a.id) ? { ...a, ...byId.get(a.id) } : a));
+          }
+          bus.emit(EV.CANVAS_CHANGED);
+          if (S.composerTargetId) M.composer?.refresh?.();
+        }
+      } catch {}
+    }, delay);
+  });
 }
 
 export async function refreshAssets() {
   const data = await api('/api/media');
   S.allAssets = Array.isArray(data.assets) ? data.assets : [];
+  let coverChanged = false;
+  if (S.doc && Array.isArray(S.doc.nodes) && S.allAssets.length) {
+    const coverMap = new Map();
+    for (const a of S.allAssets) if (a && a.id && a.coverId) coverMap.set(a.id, a);
+    if (coverMap.size) {
+      for (const n of S.doc.nodes) {
+        if (!Array.isArray(n.assets)) continue;
+        for (let i = 0; i < n.assets.length; i++) {
+          const ref = n.assets[i];
+          if (ref && ref.id && !ref.coverId && coverMap.has(ref.id)) {
+            const fresh = coverMap.get(ref.id);
+            n.assets[i] = { ...ref, coverId: fresh.coverId, previewId: fresh.previewId || ref.previewId, duration: fresh.duration || ref.duration, w: fresh.w || ref.w, h: fresh.h || ref.h };
+            coverChanged = true;
+          }
+        }
+      }
+    }
+  }
+  if (coverChanged) {
+    bus.emit(EV.CANVAS_CHANGED);
+    if (S.composerTargetId) M.composer?.refresh?.();
+  }
   return S.allAssets;
 }
 
@@ -936,10 +1248,36 @@ export async function refreshSubjects() {
 export function collectEffectiveRefs(targetNode = null, draft = S.composerDraft) {
   const out = [];
   const push = (id) => { const s = String(id || ''); if (s && !out.includes(s)) out.push(s); };
-  if (targetNode && targetNode.id !== S.composerTargetId) {
-    // 未绑定到当前生成坞的节点用自身 refAssetIds
+  const targetKind = targetNode
+    ? (targetNode.kind === 'video' ? 'video' : 'image')
+    : (draft?.kind === 'video' || modelById(draft?.params?.model)?.kind === 'video' ? 'video' : 'image');
+  const assetKindOf = (id) => {
+    const sid = String(id || '');
+    const fromAll = (S.allAssets || []).find((a) => a && String(a.id) === sid);
+    if (fromAll) return fromAll.kind || '';
+    for (const n of (S.doc?.nodes || [])) {
+      const hit = nodeAssets(n).find((a) => a && String(a.id) === sid);
+      if (hit) return hit.kind || '';
+    }
+    return '';
+  };
+  const countAudio = (aid) => {
+    const sid = String(aid || '');
+    if (audioIdsSeen.includes(sid)) return true;
+    if (audioIdsSeen.length >= 3) return false;
+    audioIdsSeen.push(sid);
+    return true;
+  };
+  const audioIdsSeen = [];
+  for (const rid of (draft?.refAssetIds || [])) {
+    const ak = assetKindOf(rid);
+    if (ak === 'audio') {
+      if (targetKind === 'video' && countAudio(rid)) push(rid);
+      continue;
+    }
+    if (targetKind === 'image' && ak === 'video') continue;
+    push(rid);
   }
-  (draft?.refAssetIds || []).forEach(push);
   const subjectIds = Array.from(new Set([...(draft?.subjectIds || []), ...(targetNode?.subjectIds || [])]));
   for (const sid of subjectIds) {
     const subj = S.subjects.find((s) => s.id === sid);
@@ -949,16 +1287,24 @@ export function collectEffectiveRefs(targetNode = null, draft = S.composerDraft)
   const upstreamInfo = [];
   for (const un of upstream) {
     const a = getActiveAsset(un);
-    if (a && a.kind !== 'audio') {
-      if (!out.includes(a.id)) push(a.id);
-      upstreamInfo.push({ node: un, asset: a, included: out.includes(a.id) });
+    if (!a) continue;
+    if (a.kind === 'audio') {
+      if (targetKind !== 'video') continue;
+      const beforeLen = out.length;
+      if (countAudio(a.id)) push(a.id);
+      upstreamInfo.push({ node: un, asset: a, included: out.includes(a.id), added: out.length > beforeLen });
+      continue;
     }
+    if (targetKind === 'image' && a.kind !== 'image') continue;
+    if (targetKind === 'video' && a.kind !== 'image' && a.kind !== 'video') continue;
+    const beforeLen = out.length;
+    push(a.id);
+    upstreamInfo.push({ node: un, asset: a, included: out.includes(a.id), added: out.length > beforeLen });
   }
-  // 根据模型卡参考上限
-  const model = modelById(draft?.params?.model) || defaultModelFor(draft?.kind || 'image');
+  const model = modelById(draft?.params?.model) || defaultModelFor(targetKind);
   const is2 = /2\.0/.test(String(model?.nativeModel || model?.id || ''));
   const maxRefs = model?.kind === 'video' ? (is2 ? 9 : 30) : 30;
-  return { assetIds: out.slice(0, maxRefs), allCount: out.length, maxRefs, subjectIds, upstreamInfo };
+  return { assetIds: out.slice(0, maxRefs), allCount: out.length, maxRefs, subjectIds, upstreamInfo, kind: targetKind };
 }
 
 /* ── 生成与工具（两段式强制确认） ── */
@@ -1002,12 +1348,24 @@ export async function requestGenerate(target = null, opts = {}) {
   }
 
   let promptAssetIds = [];
-  if (opts.refAssetIds) promptAssetIds = opts.refAssetIds.slice();
-  else if (targetNode && !targetIsActiveComposer && !opts.fromComposer) {
-    promptAssetIds = collectEffectiveRefs(targetNode, { ...draft, refAssetIds: targetNode.refAssetIds || [], subjectIds: targetNode.subjectIds || [], params }).assetIds;
-  } else {
-    promptAssetIds = collectEffectiveRefs(targetNode, { ...draft, params }).assetIds;
-  }
+  const effRefs = collectEffectiveRefs(targetNode || null, {
+    ...draft,
+    refAssetIds: opts.refAssetIds ? opts.refAssetIds.slice() : (targetNode && !targetIsActiveComposer && !opts.fromComposer ? (targetNode.refAssetIds || []) : draft?.refAssetIds || []),
+    subjectIds: targetNode && !targetIsActiveComposer && !opts.fromComposer ? (targetNode.subjectIds || []) : (draft?.subjectIds || []),
+    params,
+  });
+  promptAssetIds = effRefs.assetIds || [];
+  const isAudioAssetId = (id) => {
+    const sid = String(id || '');
+    const all = (S.allAssets || []).find((a) => a && String(a.id) === sid);
+    if (all) return all.kind === 'audio';
+    for (const n of (S.doc?.nodes || [])) {
+      const hit = nodeAssets(n).find((a) => a && String(a.id) === sid);
+      if (hit) return hit.kind === 'audio';
+    }
+    return false;
+  };
+  const audioRefIds = kind === 'video' ? promptAssetIds.filter(isAudioAssetId).slice(0, 3) : [];
 
   let createdNewNodeId = '';
   if (!targetNode) {
@@ -1067,6 +1425,7 @@ export async function requestGenerate(target = null, opts = {}) {
     model: reqModelId,
     subjectIds: targetIsActiveComposer ? (draft?.subjectIds || []) : (targetNode.subjectIds || []),
     refAssetIds: promptAssetIds,
+    audioRefAssetIds: audioRefIds,
     params: { ...params, model: reqModelId, ratio: reqRatio, quality: reqQuality, transparent: Boolean(params.transparent && !isJimengReq) },
     engine: (model?.external || isJimengReq) ? 'provider' : 'native',
     keepNodeModel: wantJimeng,
@@ -1085,7 +1444,7 @@ export async function requestGenerate(target = null, opts = {}) {
       const p = pre.preview;
       summaryRows = [
         ['生成内容', p.kind === 'video' ? '视频' : '图片'],
-        ['生成通道', String(p.model || reqModelId).startsWith('jimeng-cli:') ? '即梦一键生成（用即梦积分）' : '豆包原生直连'],
+        ['生成通道', p.billingMode === 'usage_plan' ? '豆包视频生成（走用量套餐）' : (isJimengReq ? '即梦一键生成（用即梦积分）' : '豆包原生直连')],
         ['模型', (() => {
           const raw = String(p.modelLabel || p.model || params.model).replace(/画布\s*CLI/g, '积分').replace(/^jimeng-cli:/, '');
           if (/[\u4e00-\u9fa5]/.test(raw) || /^Seedream\s|^Seedance\s/i.test(raw)) return raw;
@@ -1102,7 +1461,10 @@ export async function requestGenerate(target = null, opts = {}) {
       summaryRows.push(['张数', `${p.count || params.count || 1} 张`]);
       summaryRows.push(['参考素材', `${p.refCount ?? promptAssetIds.length} 个` + (p.subjectNames?.length ? `（含角色：${p.subjectNames.join('、')}）` : '')]);
       summaryRows.push(['消耗说明', p.costText || (isJimengReq ? (S.nativeStatus?.mock || p.mock ? '演示模式，不扣积分' : '按即梦官方积分规则扣费') : (S.nativeStatus?.mock ? '演示模式，不扣费' : '以豆包页面实际扣费为准'))]);
-      if (p.freeCount !== null && p.freeCount !== undefined && p.kind === 'video') summaryRows.push(['剩余免费视频次数', `${p.freeCount} 次`]);
+      if (p.billingMode !== 'usage_plan' && p.freeCount !== null && p.freeCount !== undefined && p.kind === 'video') summaryRows.push(['剩余免费视频次数', `${p.freeCount} 次`]);
+      if (p.billingMode === 'usage_plan') {
+        noteText = '确认后才会真正开始生成；本次走用量套餐扣点、不扣免费视频次数。上面是预估点数，开始生成后卡片上会直接显示豆包记下的真实扣点数。';
+      }
       const visWarns = (Array.isArray(p.warnings) ? p.warnings : []).filter((w) => !String(w || '').includes('没有清晰度选项'));
       if (visWarns.length) warnText = visWarns.map(plainText).join('；');
       if (S.nativeStatus?.mock || p.mock) noteText = isJimengReq ? '当前是演示模式：会完整走一遍即梦出图和版本累积流程，不扣即梦积分也不扣豆包次数。' : '当前是演示模式：会走完整生成和版本累积流程，但不会扣豆包的任何次数。';
@@ -1110,7 +1472,7 @@ export async function requestGenerate(target = null, opts = {}) {
       // 后端预检未返回 preview 时，前端自己组装确认卡，绝不跳过确认！
       summaryRows = [
         ['生成内容', kind === 'video' ? '视频' : '图片'],
-        ['生成通道', isJimengReq ? '即梦一键生成（用即梦积分）' : '豆包原生直连'],
+        ['生成通道', (!isJimengReq && kind === 'video' && audioRefIds.length > 0) ? '豆包视频生成（走用量套餐）' : (isJimengReq ? '即梦一键生成（用即梦积分）' : '豆包原生直连')],
         ['模型', model?.label || params.model],
         ['比例', reqRatio],
       ];
@@ -1120,7 +1482,7 @@ export async function requestGenerate(target = null, opts = {}) {
       }
       summaryRows.push(['张数', `${params.count} 张`]);
       summaryRows.push(['参考素材', `${promptAssetIds.length} 个`]);
-      summaryRows.push(['预计消耗', S.nativeStatus?.mock ? '演示模式，不扣费' : (kind === 'video' ? (S.nativeStatus?.freeCount > 0 ? `可能消耗 1 次免费视频次数（当前剩 ${S.nativeStatus.freeCount} 次）` : '以豆包页面实际扣费为准') : '以豆包页面实际扣费为准')]);
+      summaryRows.push(['消耗说明', S.nativeStatus?.mock ? '演示模式，不扣费' : (kind === 'video' ? (audioRefIds.length > 0 ? '走用量套餐扣点，不扣免费视频次数（以豆包实际扣费为准）' : (S.nativeStatus?.freeCount > 0 ? `预计消耗 1 次免费视频次数（当前剩 ${S.nativeStatus.freeCount} 次）` : '以豆包页面实际扣费为准')) : '以豆包页面实际扣费为准')]);
     }
 
     closeAllModals();
@@ -1143,7 +1505,7 @@ export async function requestGenerate(target = null, opts = {}) {
     if (newTasks.length) {
       updateNode(targetNode.id, { status: 'queued', statusText: '排队准备中…' }, { history: false, silent: true });
       trackTasks(newTasks);
-      toast(newTasks.length > 1 ? `已开始出 ${newTasks.length} 张图，出好后都在这张卡里翻页对比` : '已开始生成，好了会自动放进这张卡，旧版本不会丢', 'ok');
+      toast(newTasks.length > 1 ? `已开始出 ${newTasks.length} 张图，出好后都在这张卡里翻页对比` : '已开始生成，好了会自动放进这张卡，旧版本不会丢', 'ok', 3000);
       M.composer?.refresh?.();
     }
     return res;
@@ -1643,51 +2005,213 @@ export function applyAgentPlan(plan, { selectedNodeKeys = null, includeUpdates =
 }
 
 
-/* 按项目与版本定位（或新建）对应画布，并聚焦正在生成的节点（供工作台「去画布看」调用） */
+/* ── 画布与项目关联：与 canvas_link.py 同一套 projectId 口径 ── */
+
+export function normCanvasVer(v) {
+  const s = String(v || '').trim();
+  if (!s || s === '默认版' || s === 'default') return '';
+  return s;
+}
+
+function normProjectDirPath(dir) {
+  return String(dir || '').trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+function sha1HexFallback(bytes) {
+  const ml = bytes.length * 8;
+  const withOne = new Uint8Array(((bytes.length + 9 + 63) >> 6) << 6);
+  withOne.set(bytes);
+  withOne[bytes.length] = 0x80;
+  const dv = new DataView(withOne.buffer);
+  dv.setUint32(withOne.length - 8, Math.floor(ml / 4294967296), false);
+  dv.setUint32(withOne.length - 4, ml >>> 0, false);
+  let h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476, h4 = 0xc3d2e1f0;
+  const w = new Uint32Array(80);
+  const rol = (x, n) => ((x << n) | (x >>> (32 - n))) >>> 0;
+  for (let off = 0; off < withOne.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4, false);
+    for (let i = 16; i < 80; i++) w[i] = rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    let a = h0, b = h1, c = h2, d = h3, e = h4;
+    for (let i = 0; i < 80; i++) {
+      let f, k;
+      if (i < 20) { f = (b & c) | ((~b) & d); k = 0x5a827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ed9eba1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8f1bbcdc; }
+      else { f = b ^ c ^ d; k = 0xca62c1d6; }
+      const t = (rol(a, 5) + f + e + k + w[i]) >>> 0;
+      e = d; d = c; c = rol(b, 30); b = a; a = t;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0; h4 = (h4 + e) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4].map((n) => n.toString(16).padStart(8, '0')).join('');
+}
+
+export async function projectIdOfDir(dir) {
+  const norm = normProjectDirPath(dir);
+  if (!norm) return '';
+  const bytes = new TextEncoder().encode(norm);
+  let hex = '';
+  if (window.crypto && window.crypto.subtle && window.crypto.subtle.digest) {
+    try {
+      const digest = await window.crypto.subtle.digest('SHA-1', bytes);
+      hex = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    } catch {}
+  }
+  if (!hex) hex = sha1HexFallback(bytes);
+  return 'p' + hex.slice(0, 16);
+}
+
+export async function resolveProjectInfo(ctx = {}) {
+  const project = String(ctx.project || ctx.projectName || '').trim();
+  const dir = String(ctx.dir || ctx.projectDir || '').trim();
+  const version = normCanvasVer(ctx.version);
+  const projectId = String(ctx.projectId || '').trim() || (dir ? await projectIdOfDir(dir) : '');
+  return { projectId, projectName: project, version, dir };
+}
+
+export function docMatchesProject(c, info) {
+  if (!c || !info) return false;
+  if (normCanvasVer(c.version) !== normCanvasVer(info.version)) return false;
+  if (info.projectId) {
+    const cpid = String(c.projectId || '').trim();
+    if (cpid) return cpid === info.projectId;
+    return Boolean(info.projectName) && String(c.projectName || '') === info.projectName;
+  }
+  return Boolean(info.projectName) && String(c.projectName || '') === info.projectName;
+}
+
+function projectKeyOf(info) {
+  const idPart = info.projectId ? ('id:' + info.projectId) : ('name:' + (info.projectName || ''));
+  return idPart + '|' + normCanvasVer(info.version);
+}
+
+function rememberProjectCanvas() {
+  if (!S.doc || !S.doc.id) return;
+  const pid = String(S.doc.projectId || '').trim();
+  const pname = String(S.doc.projectName || '').trim();
+  if (!pid && !pname) return;
+  const key = projectKeyOf({ projectId: pid, projectName: pname, version: S.doc.version });
+  const map = { ...(UiPrefs.get('lastCanvasByProject', {}) || {}) };
+  map[key] = S.doc.id;
+  const entries = Object.entries(map);
+  const trimmed = entries.length > 100 ? Object.fromEntries(entries.slice(entries.length - 100)) : Object.fromEntries(entries);
+  UiPrefs.set('lastCanvasByProject', trimmed);
+}
+
+export async function setCanvasMeta(canvasId, meta = {}) {
+  const id = canvasId || (S.doc && S.doc.id);
+  if (!id) return null;
+  if (S.doc && S.doc.id === id && (S.saveState === 'dirty' || _saveTimer)) {
+    await saveNow().catch(() => {});
+  }
+  const body = { baseUpdatedAt: (S.doc && S.doc.id === id) ? (Number(S.doc.updatedAt) || 0) : 0 };
+  for (const k of ['projectId', 'projectName', 'version', 'title']) {
+    if (meta[k] !== undefined && meta[k] !== null) body[k] = String(meta[k]);
+  }
+  const res = await api('/api/canvases/' + encodeURIComponent(id), { method: 'PUT', body });
+  if (S.doc && S.doc.id === id && res) {
+    if (res.canvas) {
+      if (body.projectId !== undefined) S.doc.projectId = res.canvas.projectId || '';
+      if (body.projectName !== undefined) S.doc.projectName = res.canvas.projectName || '';
+      if (body.version !== undefined) S.doc.version = res.canvas.version || '';
+      if (body.title !== undefined) S.doc.title = res.canvas.title || S.doc.title;
+    }
+    if (res.updatedAt) S.doc.updatedAt = res.updatedAt;
+  }
+  await refreshCanvases().catch(() => {});
+  bus.emit(EV.CANVAS_META_CHANGED, { id });
+  return res;
+}
+
+export async function bindCanvasToProject(canvasId, target = {}) {
+  const id = canvasId || (S.doc && S.doc.id);
+  if (!id) return { ok: false };
+  const info = await resolveProjectInfo(target);
+  if (!info.projectId && !info.projectName) {
+    toast('先在工作台左边选好要关联的项目', 'info');
+    return { ok: false };
+  }
+  await refreshCanvases().catch(() => {});
+  const curTitle = (S.doc && S.doc.id === id && S.doc.title)
+    || ((S.canvases || []).find((c) => c.id === id) || {}).title
+    || '这张画布';
+  const others = (S.canvases || []).filter((c) => c.id !== id && docMatchesProject(c, info));
+  if (others.length) {
+    const ok = await openConfirm({
+      title: '把这张设为项目的画布？',
+      summaryRows: [
+        ['项目', info.projectName || info.projectId],
+        ['当前这张画布', curTitle],
+        ['原项目画布', others.map((o) => o.title || '未命名').slice(0, 2).join('、') + (others.length > 2 ? ' 等' : '')],
+      ],
+      note: '原来那张不会被删，只会改成未关联留在画布列表里；以后切到这个项目会优先打开你现在这张。',
+      confirmText: '就用这张',
+      cancelText: '不改了',
+    });
+    if (!ok) return { ok: false, cancelled: true };
+    for (const o of others) {
+      await setCanvasMeta(o.id, { projectId: '', projectName: '', version: '' }).catch(() => {});
+    }
+  }
+  await setCanvasMeta(id, { projectId: info.projectId, projectName: info.projectName, version: info.version });
+  if (!S.doc || S.doc.id !== id) {
+    await openCanvas(id).catch(() => {});
+  }
+  rememberProjectCanvas();
+  toast('已关联到项目「' + (info.projectName || '当前项目') + '」', 'ok');
+  return { ok: true };
+}
+
+export async function unbindCanvasProject(canvasId) {
+  const id = canvasId || (S.doc && S.doc.id);
+  if (!id) return;
+  await setCanvasMeta(id, { projectId: '', projectName: '', version: '' });
+  toast('已取消项目关联，这张画布现在是自由画布', 'ok');
+}
+
+/* 按项目与版本定位（或新建）对应画布；focusActive 只在「去画布看」时聚焦正在跑的节点 */
 export async function openProjectCanvas(ctx = {}, opts = {}) {
-  const project = String(ctx.project || opts.project || '').trim();
-  const dir = String(ctx.dir || opts.dir || '').trim();
-  const rawVer = String(ctx.version || opts.version || '').trim();
-  const isDefaultVer = !rawVer || rawVer === '默认版' || rawVer === 'default';
+  const info = await resolveProjectInfo(ctx);
+  const { projectId, projectName: project, version } = info;
   try { await refreshCanvases(); } catch {}
 
   const list = Array.isArray(S.canvases) ? S.canvases : [];
-  const nameMatch = (c) => {
-    if (!project) return false;
-    if (c.projectName) return c.projectName === project;
-    const t = String(c.title || '');
-    return t === project || t.startsWith(project + ' ·');
-  };
-  const verMatch = (c) => {
-    const cv = String(c.version || '').trim();
-    if (isDefaultVer) return !cv || cv === '默认版';
-    return cv === rawVer;
-  };
-
-  let target = list.find((c) => nameMatch(c) && verMatch(c));
-  if (!target && !isDefaultVer) target = list.find((c) => nameMatch(c));
+  let target = null;
+  const pkey = projectKeyOf(info);
+  if (opts.preferLast !== false && (projectId || project)) {
+    const lastMap = UiPrefs.get('lastCanvasByProject', {}) || {};
+    const lastId = String(lastMap[pkey] || '');
+    if (lastId) target = list.find((c) => c.id === lastId && docMatchesProject(c, info)) || null;
+  }
+  if (!target) target = list.find((c) => docMatchesProject(c, info)) || null;
 
   if (target && target.id) {
+    const patch = {};
+    if (projectId && !target.projectId) patch.projectId = projectId;
+    if (project && !target.projectName) patch.projectName = project;
+    if (Object.keys(patch).length) await setCanvasMeta(target.id, patch).catch(() => {});
     if (!S.doc || S.doc.id !== target.id) await openCanvas(target.id);
   } else {
-    const title = isDefaultVer ? (project || '未命名画布') : (project ? project + ' · ' + rawVer : (rawVer || '未命名画布'));
-    const meta = { projectName: project || undefined, version: isDefaultVer ? '' : rawVer };
+    const title = String(opts.title || project || '未命名画布').slice(0, 60);
+    const meta = { version };
+    if (projectId) meta.projectId = projectId;
+    if (project) meta.projectName = project;
     const created = await createCanvas(title, meta);
     if (created && created.id && (!S.doc || S.doc.id !== created.id)) await openCanvas(created.id).catch(() => {});
-    if (dir && !S.workbenchContext) S.workbenchContext = { project, dir, version: rawVer || '默认版' };
   }
 
-  // 聚焦节点：优先指定 nodeId，其次当前画布正在排队的节点
-  await new Promise((r) => setTimeout(r, 250));
-  const nodes = (S.doc && S.doc.nodes) || [];
-  let focusId = opts.nodeId && nodes.some((n) => n.id === opts.nodeId) ? opts.nodeId : '';
-  if (!focusId) {
-    const activeNode = nodes.find((n) => n.status === 'running' || n.status === 'queued');
-    if (activeNode) focusId = activeNode.id;
-  }
-  if (focusId) {
-    selectNodes([focusId]);
-    setTimeout(() => { try { M.viewport?.focusNode?.(focusId); } catch {} }, 120);
+  if (opts.focusActive !== false) {
+    await new Promise((r) => setTimeout(r, 250));
+    const nodes = (S.doc && S.doc.nodes) || [];
+    let focusId = opts.nodeId && nodes.some((n) => n.id === opts.nodeId) ? opts.nodeId : '';
+    if (!focusId) {
+      const activeNode = nodes.find((n) => n.status === 'running' || n.status === 'queued');
+      if (activeNode) focusId = activeNode.id;
+    }
+    if (focusId) {
+      selectNodes([focusId]);
+      setTimeout(() => { try { M.viewport?.focusNode?.(focusId); } catch {} }, 120);
+    }
   }
   return S.doc;
 }

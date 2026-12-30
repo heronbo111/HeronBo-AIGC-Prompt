@@ -334,6 +334,8 @@ html[data-theme="dark"] .hb-confirm-warn { color: #fbbf24; }
 .hb-world { position: absolute; left: 0; top: 0; width: 0; height: 0; transform-origin: 0 0; }
 .hb-edges-svg { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; z-index: 1; }
 .hb-edges-svg path[data-edge-hit] { pointer-events: stroke; cursor: pointer; }
+.hb-edges-svg .hb-edge-del, .hb-edge-del { pointer-events: all !important; cursor: pointer; }
+.hb-edge-del:hover circle { stroke-width: 2.5; }
 .hb-nodes-layer { position: absolute; left: 0; top: 0; z-index: 2; }
 .hb-temp-wire { stroke: var(--hb-blue); stroke-width: 2.4; stroke-dasharray: 7 6; }
 .hb-guides-layer { position: absolute; inset: 0; pointer-events: none; z-index: 3; overflow: hidden; }

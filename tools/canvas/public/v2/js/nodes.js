@@ -3,7 +3,7 @@
 
 import {
   S, M, bus, EV, mediaUrl, coverUrl, fmtBytes, clamp, esc, toast, plainText,
-  showMenu, modelById, nodeAssets, getActiveAsset, activeIndex, collectUpstreamRefs, icon,
+  showMenu, modelById, nodeAssets, getActiveAsset, activeIndex, collectUpstreamRefs, icon, openModal,
 } from './core.js';
 import * as actions from './actions.js';
 
@@ -11,8 +11,8 @@ import * as actions from './actions.js';
 const ACTIVE_STATES = new Set(['queued', 'running', 'downloading']);
 const RING = 2 * Math.PI * 21; // 进度环半径 21 的周长
 const MAX_VERSIONS = 24;
-const KIND_ICON = { image: 'image', video: 'video', text: 'text', upload: 'upload', subject: 'user' };
-const KIND_LABEL = { image: '图片', video: '视频', text: '文本', upload: '上传素材', subject: '角色主体' };
+const KIND_ICON = { image: 'image', video: 'video', audio: 'music', text: 'text', upload: 'upload', subject: 'user' };
+const KIND_LABEL = { image: '图片', video: '视频', audio: '音频', text: '文本', upload: '上传素材', subject: '角色主体' };
 const MUTED_SVG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 5 6 9H3v6h3l5 4V5z"/><path d="m16 9 5 6M21 9l-5 6"/></svg>';
 
 const cards = new Map(); // 节点 id → 卡片记录
@@ -156,6 +156,16 @@ function mediaRatio(node, asset) {
   return `1 / ${k.toFixed(4)}`;
 }
 
+function isAudioCard(node) {
+  if (!node) return false;
+  if (node.kind === 'audio') return true;
+  // 兜底兼容还没被 normalize 的旧数据：节点里只有音频、没有图片和视频时按音频卡画
+  const arr = nodeAssets(node);
+  return arr.length > 0
+    && arr.some((a) => a && a.kind === 'audio')
+    && !arr.some((a) => a && (a.kind === 'image' || a.kind === 'video'));
+}
+
 /* ── 卡片骨架：每个节点只建一次，之后只改内容 ── */
 function createCard(node) {
   const el = document.createElement('div');
@@ -171,7 +181,7 @@ function createCard(node) {
       <div class="hb-node-media-in"></div>
       <div class="hb-node-placeholder">
         <span class="hb-ph-ic">${icon('image', 18)}</span>
-        <span class="hb-ph-text">在下方写句提示词就能出图</span>
+        <span class="hb-ph-text">${node.kind === 'video' ? '在下方写句提示词就能出视频' : '在下方写句提示词就能出图'}</span>
       </div>
       <div class="hb-ver-cap hidden">只保留最近 ${MAX_VERSIONS} 版</div>
       <div class="hb-film"></div>
@@ -202,6 +212,7 @@ function createCard(node) {
         <div class="hb-np-time"></div>
       </div>
     </div>
+    <div class="hb-node-audio hidden"></div>
     <div class="hb-node-text hidden"></div>
     <div class="hb-node-foot">
       <span class="hb-node-spec"></span>
@@ -209,7 +220,10 @@ function createCard(node) {
     </div>
     <div class="hb-node-err hidden">
       <span class="hb-node-err-text"></span>
-      <button type="button" class="hb-node-err-retry" data-act="retry" data-nodrag="true">重试</button>
+      <div class="hb-node-err-ops">
+        <button type="button" class="hb-node-err-more" data-act="show-error" data-nodrag="true">看原因</button>
+        <button type="button" class="hb-node-err-retry" data-act="retry" data-nodrag="true">重试</button>
+      </div>
     </div>
     <span class="hb-port in" data-port="in"></span>
     <span class="hb-port out" data-port="out"></span>
@@ -239,6 +253,7 @@ function createCard(node) {
       npTime: q('.hb-np-time'),
       cancel: q('.hb-np-cancel'),
       text: q('.hb-node-text'),
+      audio: q('.hb-node-audio'),
       foot: q('.hb-node-foot'),
       spec: q('.hb-node-spec'),
       meta: q('.hb-node-meta'),
@@ -256,6 +271,7 @@ function createCard(node) {
     vDur: 0,
     filmKey: '',
     textValue: null,
+    audioKey: '',
     running: false,
     hover: false,
     filmTimer: 0,
@@ -281,13 +297,20 @@ function makeVideo(card, asset) {
   v.muted = true;
   v.loop = true;
   v.playsInline = true;
-  v.preload = 'metadata';
+  v.preload = 'auto';
   v.setAttribute('muted', '');
   v.setAttribute('playsinline', '');
-  v.poster = coverUrl(asset) || '';
+  const poster = coverUrl(asset);
+  if (poster) v.poster = poster;
   v.src = mediaUrl(asset);
   card.vDur = Number(asset.duration) || 0;
-  v.addEventListener('loadedmetadata', () => syncVideoTime(card));
+  v.addEventListener('loadedmetadata', () => {
+    if (!v.poster && v.currentTime === 0) {
+      try { v.currentTime = Math.min(0.08, Number(v.duration || 1) * 0.02); } catch {}
+    }
+    syncVideoTime(card);
+  });
+  v.addEventListener('seeked', () => { if (!card.hover) syncVideoTime(card); });
   v.addEventListener('timeupdate', () => syncVideoTime(card));
   return v;
 }
@@ -344,11 +367,12 @@ function paint(card, node) {
   const p = card.parts;
   const assets = nodeAssets(node);
   const asset = getActiveAsset(node);
-  const isText = node.kind === 'text';
-  const tasks = activeTasksOf(node.id);
-  const running = tasks.length > 0 || node.status === 'queued' || node.status === 'running';
-  const errored = !running && node.status === 'error';
-  const multi = assets.length > 1;
+  const audioCard = isAudioCard(node);
+  const isText = !audioCard && node.kind === 'text';
+  const tasks = audioCard ? [] : activeTasksOf(node.id);
+  const running = !audioCard && (tasks.length > 0 || node.status === 'queued' || node.status === 'running');
+  const errored = !audioCard && !running && node.status === 'error';
+  const multi = !audioCard && assets.length > 1;
   card.running = running;
 
   // 位置和宽度只在变化时写，生成中的视频不会被拽回去重载
@@ -359,7 +383,7 @@ function paint(card, node) {
     card.x = x;
     card.y = y;
   }
-  const w = Math.round(Number(node.w) || 300);
+  const w = Math.round(Number(node.w) || (audioCard ? 340 : 300));
   if (card.w !== w) {
     el.style.width = w + 'px';
     card.w = w;
@@ -367,32 +391,103 @@ function paint(card, node) {
 
   toggleClass(el, 'sel', isSel(node.id));
   toggleClass(el, 'is-text', isText);
+  toggleClass(el, 'is-audio', audioCard);
   toggleClass(el, 'multi', multi);
   toggleClass(el, 'running', running);
   toggleClass(el, 'errored', errored);
-  if (el.dataset.kind !== node.kind) el.dataset.kind = node.kind;
+  const kindAttr = audioCard ? 'audio' : node.kind;
+  if (el.dataset.kind !== kindAttr) el.dataset.kind = kindAttr;
   if (el.dataset.status !== node.status) el.dataset.status = node.status;
 
-  const iconName = KIND_ICON[node.kind] || 'image';
+  const iconName = audioCard ? 'music' : (KIND_ICON[node.kind] || 'image');
   if (card.iconName !== iconName) {
     card.iconName = iconName;
     p.ic.innerHTML = icon(iconName, 13);
   }
   if (!card.editing) setText(p.title, plainText(headTitle(node)));
 
-  if (isText) {
+  if (audioCard) {
     toggleClass(p.media, 'hidden', true);
+    toggleClass(p.text, 'hidden', true);
+    toggleClass(p.audio, 'hidden', false);
+    paintAudio(card, node, asset);
+    toggleClass(p.verRow, 'hidden', true);
+    toggleClass(p.verCap, 'hidden', true);
+    if (card.filmKey !== '__audio__') { card.filmKey = '__audio__'; p.film.textContent = ''; }
+  } else if (isText) {
+    toggleClass(p.media, 'hidden', true);
+    toggleClass(p.audio, 'hidden', true);
     toggleClass(p.text, 'hidden', false);
     paintText(card, node);
+    paintVersions(card, node, assets, asset, multi);
   } else {
     toggleClass(p.media, 'hidden', false);
+    toggleClass(p.audio, 'hidden', true);
     toggleClass(p.text, 'hidden', true);
     paintMedia(card, node, asset);
+    paintVersions(card, node, assets, asset, multi);
   }
 
-  paintVersions(card, node, assets, asset, multi);
   paintProgress(card, node, tasks, running);
   paintFoot(card, node, assets, asset, errored);
+}
+
+function paintAudio(card, node, asset) {
+  const p = card.parts;
+  const boxAsset = asset && asset.kind === 'audio' ? asset : nodeAssets(node).find((a) => a && a.kind === 'audio');
+  const key = boxAsset ? String(boxAsset.id) : '';
+  if (card.audioKey === key && p.audio.firstChild) return; // 同一音频不重建 DOM，避免打断播放进度
+  card.audioKey = key;
+  p.audio.textContent = '';
+  if (!boxAsset) {
+    const empty = document.createElement('div');
+    empty.className = 'hb-audio-empty';
+    empty.textContent = '这张音频卡里还没有音频文件，可以删掉重传一个音频';
+    p.audio.appendChild(empty);
+    return;
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'hb-audio-box';
+  const top = document.createElement('div');
+  top.className = 'hb-audio-top';
+  const badge = document.createElement('div');
+  badge.className = 'hb-audio-badge';
+  badge.innerHTML = icon('music', 20);
+  const info = document.createElement('div');
+  info.className = 'hb-audio-info';
+  const nameEl = document.createElement('div');
+  nameEl.className = 'hb-audio-name';
+  nameEl.textContent = plainText(node.title || boxAsset.name || '音频素材');
+  nameEl.title = plainText(boxAsset.name || node.title || '音频素材');
+  const subEl = document.createElement('div');
+  subEl.className = 'hb-audio-sub';
+  const renderSub = (durSec) => {
+    const parts = [];
+    if (durSec && Number.isFinite(durSec)) parts.push(fmtClock(Math.round(durSec)));
+    if (boxAsset.bytes) parts.push(fmtBytes(boxAsset.bytes));
+    parts.push('音频');
+    subEl.textContent = parts.join(' · ');
+  };
+  renderSub(Number(boxAsset.duration) || 0);
+  info.appendChild(nameEl);
+  info.appendChild(subEl);
+  top.appendChild(badge);
+  top.appendChild(info);
+
+  const audioEl = document.createElement('audio');
+  audioEl.className = 'hb-audio-native';
+  audioEl.controls = true;
+  audioEl.preload = 'metadata';
+  audioEl.setAttribute('data-nodrag', 'true');
+  audioEl.src = mediaUrl(boxAsset);
+  audioEl.addEventListener('loadedmetadata', () => {
+    renderSub(audioEl.duration);
+  });
+  audioEl.addEventListener('pointerdown', (ev) => ev.stopPropagation());
+
+  wrap.appendChild(top);
+  wrap.appendChild(audioEl);
+  p.audio.appendChild(wrap);
 }
 
 function paintText(card, node) {
@@ -434,7 +529,13 @@ function paintMedia(card, node, asset) {
 
   const kind = isVideo ? 'video' : 'image';
   const key = String(asset.id);
-  if (card.mediaKey === key && card.mediaKind === kind) return; // 同一版不动它，视频不重载
+  if (card.mediaKey === key && card.mediaKind === kind) {
+    if (isVideo && card.mediaEl) {
+      const poster = coverUrl(asset);
+      if (poster && card.mediaEl.poster !== poster) card.mediaEl.poster = poster;
+    }
+    return;
+  }
   const next = isVideo ? makeVideo(card, asset) : makeImage(asset);
   p.mediaIn.textContent = '';
   p.mediaIn.appendChild(next);
@@ -534,6 +635,7 @@ function paintProgress(card, node, tasks, running) {
 }
 
 function specText(node, asset) {
+  if (isAudioCard(node)) return '音频素材';
   if (node.kind === 'text') return '';
   if (node.kind === 'upload' || node.kind === 'subject') {
     if (asset && asset.w && asset.h) return `${asset.w}×${asset.h}`;
@@ -553,18 +655,48 @@ function paintFoot(card, node, assets, asset, errored) {
   toggleClass(p.err, 'hidden', !errored);
   toggleClass(p.foot, 'hidden', errored);
   if (errored) {
-    setText(p.errText, plainText(node.statusText || '这张没生成出来，换个说法再试一次'));
+    const rawMsg = plainText(node.statusText || '');
+    const msg = displayFailReason(rawMsg);
+    const costNote = plainText(node.usageCostText || '');
+    setText(p.errText, costNote ? `${msg}\n${costNote}` : msg);
+    p.err.title = (msg !== rawMsg ? `${msg}（豆包原话：${rawMsg || '生成失败，请重试'}）` : msg) + (costNote ? `；${costNote}` : '');
+    return;
+  }
+  if (isAudioCard(node)) {
+    setText(p.spec, '音频');
+    toggleClass(p.spec, 'hidden', false);
+    p.spec.title = '';
+    p.meta.className = 'hb-node-meta';
+    setText(p.meta, '');
+    p.meta.title = '';
     return;
   }
   const spec = specText(node, asset);
   setText(p.spec, spec);
   toggleClass(p.spec, 'hidden', !spec);
   p.spec.title = spec ? '双击修改参数' : '';
+  const ups = (collectUpstreamRefs(node.id) || []).filter(Boolean);
   const bits = [];
-  const refs = collectUpstreamRefs(node.id).length;
+  let refs = ups.length;
+  if (node.kind === 'image') {
+    // 图片卡不吃视频与音频参考，底部参考张数只算真正用得上图片的连线
+    refs = ups.filter((un) => un.kind !== 'video' && un.kind !== 'audio').length;
+  }
   if (refs) bits.push(`${refs} 张参考`);
   if (assets.length > 1) bits.push(`共 ${assets.length} 版`);
+  const costText = plainText(node.usageCostText || '');
+  if (costText) {
+    // 右下角单独放实扣小胶囊，左边模型参数不被挤掉；悬停看套餐明细
+    const shortMatch = costText.match(/实扣\s*[\d.]+\s*点/);
+    const shortLabel = shortMatch ? shortMatch[0] : costText;
+    p.meta.className = 'hb-node-meta has-cost';
+    setText(p.meta, shortLabel);
+    p.meta.title = bits.length ? `${bits.join(' · ')}\n${costText}` : costText;
+    return;
+  }
+  p.meta.className = 'hb-node-meta';
   setText(p.meta, bits.join(' · '));
+  p.meta.title = '';
 }
 
 /* ── 整层同步：老卡片复用，只补新卡、删旧卡 ── */
@@ -664,6 +796,13 @@ function tick() {
 
 /* ── 工具条内容：按节点里装的素材类型给不同按钮 ── */
 function itemsFor(node) {
+  if (isAudioCard(node) || (getActiveAsset(node) && getActiveAsset(node).kind === 'audio')) {
+    return [
+      { action: 'download', label: '下载音频', icon: 'download' },
+      { sep: true },
+      { action: 'delete', label: '删除', icon: 'trash', danger: true },
+    ];
+  }
   if (node.kind === 'text') {
     return [
       { action: 'text_to_image', label: '转为生图', icon: 'image' },
@@ -691,13 +830,6 @@ function itemsFor(node) {
       { action: 'download', label: '下载', icon: 'download' },
       { action: 'preview', label: '全屏看', icon: 'maximize' },
       { action: 'to_workbench', label: '收进项目', icon: 'send' },
-      { action: 'delete', label: '删除', icon: 'trash', danger: true },
-    ];
-  }
-  if (asset.kind === 'audio') {
-    return [
-      { action: 'download', label: '下载', icon: 'download' },
-      { action: 'preview', label: '全屏看', icon: 'maximize' },
       { action: 'delete', label: '删除', icon: 'trash', danger: true },
     ];
   }
@@ -1068,6 +1200,129 @@ function downloadAsset(node, asset) {
   a.remove();
 }
 
+export function displayFailReason(statusText) {
+  const s = String(statusText || '').trim();
+  if (/^(本次)?(视频|图片)?生成失败[，,]?\s*(请重试|请稍后重试|请重新生成)?[。.!！]?$/.test(s)) {
+    return '豆包只回了「生成失败」，没写具体原因';
+  }
+  return s || '这张卡没生成出来，豆包没给具体原因';
+}
+
+export function failAdviceLines(text) {
+  const s = String(text || '');
+  const noCharge = /未消耗.*额度/.test(s);
+  const withChargeNote = (lines) => (noCharge ? ['这次拦截豆包官方说了不扣生成额度，放心调整后再试。', ...lines] : lines);
+
+  if (/没写具体原因|没给具体原因|只回了「生成失败」/.test(s)) {
+    return withChargeNote([
+      '上游这次只给了「生成失败」这句笼统提示，没把具体原因传给画布（画布没有截断它）。',
+      '最常见三类原因：① 提示词含知名 IP 角色名（版权）；② 参考图里有真人正脸照片（肖像保护）；③ 有敏感词或冲突画面（内容审核）。',
+      '你也可以去豆包客户端左侧「画布」打开同一个画布，看豆包原生那条作品旁边有没有官方提示。',
+    ]);
+  }
+  if (/冒充|伪造身份|误导他人/.test(s)) {
+    return withChargeNote([
+      '这段描述可能被判定为伪造真人身份或误导他人。',
+      '把涉及具体真人身份、新闻现场感的描述换掉，改成普通原创角色的动作或口播再试。',
+    ]);
+  }
+  if (/肖像|分身|人脸/.test(s)) {
+    return withChargeNote([
+      'Seedance 对真人肖像有分身保护：参考图里如果有真人明星、网红或陌生人的正脸照片，容易被拦。',
+      '去豆包完成分身认证后用分身形象生成；或者换非真人参考图（插画、三视图），也可以先只写文字描述试试。',
+    ]);
+  }
+  if (/版权|著作权|侵权|未授权/.test(s)) {
+    return withChargeNote([
+      '提示词或参考图里可能有受版权保护的角色或形象（比如知名动画、影视、游戏里的角色名）。',
+      '把角色名换成原创外观描述（写清穿着、颜色、发型、体型，不提角色名），或者换一张非 IP 的参考图再试。',
+      '想确认有没有扣额度，可以去豆包「我的」里看一眼生成额度。',
+    ]);
+  }
+  if (/额度不足|次数不足|余额不足|额度已用完|会员|付费|开通/.test(s)) {
+    return [
+      '这是账号额度或会员权益不够，不是提示词写坏了。',
+      '去豆包「我的」里看剩余生成次数或会员状态，也可以先换个模型试试。',
+    ];
+  }
+  if (/审核|违规|敏感|踩线/.test(s)) {
+    return withChargeNote([
+      '内容审核没通过，但豆包没展开具体是哪个词或哪张图踩线。',
+      '试着把冲突、敏感词换成温和的日常描述，或者换一张更干净的参考图再试。',
+    ]);
+  }
+  return withChargeNote([
+    '按上面的原因调整一下提示词或参考图，再重新生成。',
+    '如果看不太懂这句原因，点「复制原因」把它发给我，我帮你判断卡在哪。',
+  ]);
+}
+
+function copyFailReasonText(text) {
+  const body = String(text || '').trim();
+  if (!body) {
+    toast('现在还没有可复制的失败原因', 'info', 2000);
+    return;
+  }
+  const done = () => toast('已复制失败原因和修改建议，可以直接发给我', 'ok', 2400);
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(body).then(done, () => fallbackCopy(body, done));
+  } else {
+    fallbackCopy(body, done);
+  }
+}
+
+export function copyFailReasonForNode(node) {
+  if (!node) return;
+  const text = displayFailReason(node.statusText);
+  const advice = failAdviceLines(text).map((line, i) => `${i + 1}. ${line}`).join('\n');
+  copyFailReasonText(`失败原因：${text}\n\n修改建议：\n${advice}`);
+}
+
+function openFailReasonModal(node) {
+  const reason = displayFailReason(node.statusText);
+  const tips = failAdviceLines(reason);
+  const kindName = node.kind === 'video' ? '视频卡片' : node.kind === 'image' ? '图片卡片' : '画布卡片';
+
+  const box = document.createElement('div');
+  box.className = 'hb-fail-modal';
+
+  const reasonLabel = document.createElement('div');
+  reasonLabel.className = 'hb-fail-sec-label';
+  reasonLabel.textContent = '失败原因';
+  box.appendChild(reasonLabel);
+
+  const reasonBox = document.createElement('div');
+  reasonBox.className = 'hb-fail-reason-box';
+  reasonBox.textContent = reason;
+  box.appendChild(reasonBox);
+
+  const tipsLabel = document.createElement('div');
+  tipsLabel.className = 'hb-fail-sec-label hb-fail-sec-label-2';
+  tipsLabel.textContent = '怎么改更容易过';
+  box.appendChild(tipsLabel);
+
+  const list = document.createElement('ul');
+  list.className = 'hb-fail-tips-list';
+  for (const line of tips) {
+    const li = document.createElement('li');
+    li.textContent = line;
+    list.appendChild(li);
+  }
+  box.appendChild(list);
+
+  openModal({
+    title: '这次为什么没生成出来',
+    subtitle: `${kindName} · 改好提示词或参考图再试，比直接重试更容易过`,
+    width: 520,
+    bodyEl: box,
+    footerHtml: '<button type="button" class="hb-text-btn" data-fail-copy>复制原因</button><button type="button" class="hb-primary-btn" data-close-modal>知道了</button>',
+    onMount(card) {
+      const copyBtn = card.querySelector('[data-fail-copy]');
+      if (copyBtn) copyBtn.addEventListener('click', () => copyFailReasonForNode(node));
+    },
+  });
+}
+
 function copyText(node) {
   const text = String(node.text || node.prompt || '');
   if (!text) {
@@ -1193,9 +1448,10 @@ function openNodeMenu(node, x, y) {
   const items = [];
   const assets = nodeAssets(node);
   const isText = node.kind === 'text';
-  const catAccent = node.kind === 'video' ? 's2' : (isText ? 's3' : 's1');
+  const isAudio = isAudioCard(node);
+  const catAccent = isAudio ? 's4' : (node.kind === 'video' ? 's2' : (isText ? 's3' : 's1'));
 
-  if (!isText && assets.length > 1) {
+  if (!isText && !isAudio && assets.length > 1) {
     const cur = activeIndex(node);
     items.push({ section: '切换版本（共 ' + assets.length + ' 版）' });
     assets.slice(0, 6).forEach((a, i) => {
@@ -1220,7 +1476,7 @@ function openNodeMenu(node, x, y) {
     items.push({ sep: true });
   }
 
-  items.push({ section: isText ? '文本便签操作' : (node.kind === 'video' ? '视频卡操作' : '图片卡操作') });
+  items.push({ section: isAudio ? '音频卡操作' : (isText ? '文本便签操作' : (node.kind === 'video' ? '视频卡操作' : '图片卡操作')) });
   itemsFor(node).forEach((it) => {
     if (it.sep) {
       items.push({ sep: true });
@@ -1686,6 +1942,9 @@ function onClick(e) {
     case 'retry':
       dispatch('regenerate', node.id);
       break;
+    case 'show-error':
+      openFailReasonModal(node);
+      break;
     default:
       break;
   }
@@ -1697,12 +1956,23 @@ function onDblClick(e) {
   const node = nodeById(card.id);
   if (!node) return;
   if (e.target.closest('.hb-node-spec')) {
+    if (isAudioCard(node)) return;
     actions.selectNodes([node.id]);
     if (M.composer && typeof M.composer.focus === 'function') M.composer.focus();
     return;
   }
   if (e.target.closest('.hb-node-title')) {
     startTitleEdit(card, node);
+    return;
+  }
+  if (isAudioCard(node)) {
+    if (!e.target.closest('audio')) {
+      const box = card.parts.audio?.querySelector('audio');
+      if (box) {
+        if (box.paused) box.play().catch(() => {});
+        else box.pause();
+      }
+    }
     return;
   }
   if (node.kind === 'text') {

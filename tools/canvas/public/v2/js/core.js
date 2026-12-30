@@ -74,6 +74,7 @@ export const bus = {
 export const EV = {
   CANVAS_LOADED: 'CANVAS_LOADED',
   CANVAS_CHANGED: 'CANVAS_CHANGED',
+  CANVAS_META_CHANGED: 'CANVAS_META_CHANGED',
   SELECTION_CHANGED: 'SELECTION_CHANGED',
   VIEW_CHANGED: 'VIEW_CHANGED',
   SAVE_STATE: 'SAVE_STATE',
@@ -117,7 +118,7 @@ export function coverUrl(asset) {
   if (!asset) return '';
   if (typeof asset === 'string') return mediaUrl(asset);
   if (asset.coverId) return mediaUrl(asset.coverId);
-  if (asset.kind === 'video' && asset.thumbUrl) return asset.thumbUrl;
+  if (asset.kind === 'video') return asset.thumbUrl || '';
   return mediaUrl(asset);
 }
 
@@ -611,6 +612,10 @@ export function nodeAssets(node) {
 export function getActiveAsset(node) {
   const arr = nodeAssets(node);
   if (!arr.length) return null;
+  if (node?.kind === 'audio') {
+    const audio = arr.find((a) => a && a.kind === 'audio');
+    if (audio) return audio;
+  }
   const id = node?.activeAssetId;
   if (id) {
     const found = arr.find((a) => a.id === id);
@@ -648,6 +653,8 @@ const ICON_PATHS = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   image: '<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-4.5-4.5L7 20"/>',
   video: '<rect x="2.5" y="5" width="14" height="14" rx="3"/><path d="m16.5 10 5-3v10l-5-3z"/>',
+  audio: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+  music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
   text: '<path d="M5 6V4h14v2M12 4v16M9 20h6"/>',
   upload: '<path d="M12 16V4m-4 4 4-4 4 4"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
   download: '<path d="M12 4v12m-4-4 4 4 4-4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',

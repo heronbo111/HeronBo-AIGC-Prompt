@@ -63,17 +63,28 @@
 }
 .hb-canvas-title:hover { background: var(--bg-hover); }
 .hb-canvas-title:focus { background: var(--bg-input); border-color: var(--border-blue); outline: none; }
-.hb-save-badge {
-  font-size: 11px;
-  color: var(--text-3);
-  padding: 2px 8px;
+.hb-canvas-switch-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--border-1);
   border-radius: var(--r-pill);
   background: var(--bg-subtle);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
   white-space: nowrap;
+  cursor: pointer;
   flex: 0 0 auto;
+  transition: background var(--hb-d1) var(--hb-ease), color var(--hb-d1) var(--hb-ease), border-color var(--hb-d1) var(--hb-ease);
 }
-.hb-save-badge[data-state="dirty"], .hb-save-badge[data-state="saving"] { color: var(--warn); }
-.hb-save-badge[data-state="saved"] { color: var(--ok); }
+.hb-canvas-switch-btn:hover, .hb-canvas-switch-btn.active {
+  color: var(--text-1);
+  border-color: var(--border-blue);
+  background: var(--bg-hover);
+}
 
 .hb-native-pill {
   display: inline-flex;

@@ -137,9 +137,9 @@ async function main() {
     const audioPath = mediaPath(audioAsset.id);
     const audioProbe = ffprobe(audioPath);
     check('分离出来的是纯音频 m4a', audioProbe.streams.some((s) => s.codec_type === 'audio') && !audioProbe.streams.some((s) => s.codec_type === 'video') && /\.m4a$/.test(audioAsset.name), JSON.stringify({ name: audioAsset.name, streams: audioProbe.streams.map((s) => s.codec_type) }));
-    check('音频节点标成音频类型', r.data.node && r.data.node.kind === 'upload' && r.data.node.assets[0].kind === 'audio', JSON.stringify(r.data.node));
+    check('音频节点标成音频类型', r.data.node && r.data.node.kind === 'audio' && r.data.node.assets[0].kind === 'audio', JSON.stringify(r.data.node));
     let canvas = await readCanvas();
-    check('画布多了一个音频节点和一条连线', canvas.nodes.length === 3 && canvas.edges.length === 1 && canvas.edges[0].from === 'nvideo001' && canvas.edges[0].to === r.data.node.id, JSON.stringify(canvas.edges));
+    check('画布多了一个音频节点，且不自动往音频卡连入向线', canvas.nodes.length === 3 && canvas.edges.length === 0, JSON.stringify({ nodes: canvas.nodes.length, edges: canvas.edges }));
     const audioRes = await fetch(`http://127.0.0.1:${PORT}/api/media/${audioAsset.id}`);
     check('分离出的音频能从画布播放地址取到', audioRes.status === 200 && (audioRes.headers.get('content-type') || '').includes('audio'), audioRes.headers.get('content-type'));
 

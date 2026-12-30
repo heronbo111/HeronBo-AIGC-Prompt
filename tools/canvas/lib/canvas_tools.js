@@ -131,7 +131,7 @@ function opsGuide() {
     '你能对画布做的操作（通过 ops 数组下发，按顺序执行，后面的 op 可以引用前面 node.add 新建节点的 id）：',
     '- {"op":"node.add","kind":"image|video|text","title":"短标题","prompt":"生图/生视频提示词","text":"文字内容（kind=text 时填）","model":"模型id（可选）","ratio":"16:9|9:16|1:1|4:3|3:4 等（可选）","quality":"1K|2K|480P|720P 等（可选）","count":1,"duration":10,"x":100,"y":100,"from":["上游节点id"],"assetId":"已有素材id（可选，直接放进节点）","subjectIds":["主体id"]}',
     '- {"op":"node.set","id":"节点id","prompt":"新提示词","title":"新标题","model":"模型id","ratio":"16:9","quality":"2K","count":2,"duration":10}',
-    '- {"op":"edge.connect","from":"上游节点id","to":"下游节点id"}',
+    ' - {"op":"edge.connect","from":"上游节点id","to":"下游节点id"}（方向是参考从 from 流向 to；视频连图片会自动反过来连；音频卡也可以 connect 到视频卡一起当参考素材；音频不能连给图片卡）',
     '- {"op":"edge.disconnect","from":"上游节点id","to":"下游节点id"}',
     '- {"op":"node.move","id":"节点id","x":0,"y":0} 或 {"op":"node.layout","ids":["id1","id2"],"mode":"row|col|grid"}',
     '- {"op":"node.delete","id":"节点id"}',
@@ -215,15 +215,18 @@ function pickParams(rawParams, modelInfo, current = {}) {
   return params;
 }
 
-/** 收集上游参考素材：只收图片（2.5/2.6 视频可带参考视频由桥层按类型分桶），音频一律不放进参考列表。 */
+/** 收集上游参考素材：图片目标只收图片，视频目标收图片和参考视频，音频一律不进画面参考列表。 */
 function collectRefs(doc, store, node, opts = {}) {
   const refs = [];
   const seen = new Set();
   const modelId = String(node.params && node.params.model || '');
-  let limit = node.kind === 'video' ? 30 : 30;
+  let limit = 30;
+  let allowVideo = node.kind === 'video';
   if (typeof modelsApi.refLimitsFor === 'function') {
     const lim = modelsApi.refLimitsFor(modelId || node.kind);
     if (lim && Number(lim.maxTotal) > 0) limit = Number(lim.maxTotal);
+    if (node.kind === 'video' && lim && lim.maxVideos === 0) allowVideo = false;
+    if (node.kind !== 'video') allowVideo = false;
   } else if (node.kind === 'video' && /^seedance_2\.0/.test(modelId)) {
     limit = 9;
   }
@@ -236,6 +239,7 @@ function collectRefs(doc, store, node, opts = {}) {
     if (!asset) return;
     const kind = asset.kind || (String(asset.mime || '').startsWith('audio/') ? 'audio' : 'image');
     if (kind === 'audio' || String(asset.mime || '').startsWith('audio/')) return;
+    if (kind === 'video' && !allowVideo) return;
     seen.add(id);
     refs.push(id);
   };
@@ -305,8 +309,37 @@ async function applyOps({ store, tasks, doc, ops, allowRun = false, logger = nul
     if (!from || !to || from === to) return false;
     doc.edges = Array.isArray(doc.edges) ? doc.edges : [];
     if (doc.edges.some((e) => e.from === from && e.to === to)) return false;
+    const reaches = (cur, target, visited = new Set()) => {
+      if (cur === target) return true;
+      if (visited.has(cur)) return false;
+      visited.add(cur);
+      return doc.edges.filter((e) => e.from === cur).some((e) => reaches(e.to, target, visited));
+    };
+    if (reaches(to, from)) return false;
     doc.edges.push({ id: 'e' + crypto.randomBytes(4).toString('hex'), from, to });
     return true;
+  };
+  const edgeKindOf = (n) => {
+    if (!n) return 'image';
+    if (n.kind === 'audio') return 'audio';
+    if (n.kind === 'text') return 'text';
+    if (n.kind === 'video') return 'video';
+    const arr = Array.isArray(n.assets) ? n.assets : [];
+    const hasAud = arr.some((a) => a && (a.kind === 'audio' || String(a.mime || '').startsWith('audio/')));
+    const hasVis = arr.some((a) => a && (a.kind === 'image' || a.kind === 'video'));
+    if (hasAud && !hasVis) return 'audio';
+    return 'image';
+  };
+  const checkEdgeDir = (fromNode, toNode) => {
+    const fk = edgeKindOf(fromNode);
+    const tk = edgeKindOf(toNode);
+    if (tk === 'audio') return { ok: false, msg: '音频卡是独立素材源头，不用往里连线' };
+    if (fk === 'audio') {
+      if (tk === 'video') return { ok: true };
+      return { ok: false, msg: '音频只能连给视频卡，不能连给图片或其他卡' };
+    }
+    if (fk === 'video' && tk === 'image') return { ok: false, canFlip: true, msg: '图片生成不吃视频参考' };
+    return { ok: true };
   };
   const removeNode = (nodeId) => {
     const before = (doc.nodes || []).length;
@@ -335,39 +368,45 @@ async function applyOps({ store, tasks, doc, ops, allowRun = false, logger = nul
     const raw = opAlias[rawOp] ? Object.assign({}, rawIn, { op }) : rawIn;
     try {
       if (op === 'node.add') {
-        const kind = ['image', 'video', 'text'].includes(raw.kind) ? raw.kind : 'image';
+        const kind = ['image', 'video', 'text', 'audio'].includes(raw.kind) ? raw.kind : 'image';
+        const rawAsset = raw.assetId ? findAssetByPrefix(store, raw.assetId) : null;
+        const finalKind = kind === 'audio' || (rawAsset && rawAsset.kind === 'audio') ? 'audio' : kind;
         let nodeParams = pickParams(raw.params || raw, modelInfo, {});
-        if (!nodeParams.model) {
-          const def = kind === 'video' ? DEFAULT_VIDEO_MODEL : DEFAULT_IMAGE_MODEL;
-          nodeParams = pickParams({ model: def, quality: nodeParams.quality, duration: nodeParams.duration }, modelInfo, nodeParams);
-          if (kind === 'image') nodeParams.quality = '';
+        if (finalKind === 'audio') {
+          nodeParams = { model: '', ratio: 'auto' };
+        } else {
+          if (!nodeParams.model) {
+            const def = finalKind === 'video' ? DEFAULT_VIDEO_MODEL : DEFAULT_IMAGE_MODEL;
+            nodeParams = pickParams({ model: def, quality: nodeParams.quality, duration: nodeParams.duration }, modelInfo, nodeParams);
+            if (finalKind === 'image') nodeParams.quality = '';
+          }
+          if (finalKind === 'text' && raw.model === undefined && (!raw.params || raw.params.model === undefined)) nodeParams.model = '';
         }
-        if (kind === 'text' && raw.model === undefined && (!raw.params || raw.params.model === undefined)) nodeParams.model = '';
         const spot = raw.x !== undefined && raw.y !== undefined
           ? { x: Math.round(Number(raw.x) || 0), y: Math.round(Number(raw.y) || 0) }
           : nextSpot(doc, addedCount.n++);
-        let ratio = String(raw.ratio || (raw.params && raw.params.ratio) || '').trim();
+        let ratio = finalKind === 'audio' ? 'auto' : String(raw.ratio || (raw.params && raw.params.ratio) || '').trim();
         const modelEntry = modelInfo.byId.get(nodeParams.model);
         const allowedRatios = (modelEntry && Array.isArray(modelEntry.ratios) && modelEntry.ratios.length)
           ? modelEntry.ratios
           : Array.from(RATIO_SET);
         if (ratio && !allowedRatios.includes(ratio) && !RATIO_SET.has(ratio)) ratio = '';
         if (ratio && modelEntry && Array.isArray(modelEntry.ratios) && !modelEntry.ratios.includes(ratio)) ratio = '';
-        if (!ratio) ratio = kind === 'text' ? '1:1' : (allowedRatios.includes('9:16') ? '9:16' : (allowedRatios[0] || '1:1'));
+        if (!ratio) ratio = finalKind === 'audio' ? 'auto' : (finalKind === 'text' ? '1:1' : (allowedRatios.includes('9:16') ? '9:16' : (allowedRatios[0] || '1:1')));
         const node = {
           id: newNodeId(),
-          kind,
-          title: String(raw.title || (kind === 'text' ? '文字' : 'AI 新建')).slice(0, 40),
+          kind: finalKind,
+          title: String(raw.title || (finalKind === 'text' ? '文字' : (finalKind === 'audio' ? '音频素材' : 'AI 新建'))).slice(0, 40),
           x: spot.x,
           y: spot.y,
-          w: kind === 'text' ? 320 : 300,
-          h: kind === 'text' ? 220 : 520,
-          prompt: String(raw.prompt || '').slice(0, 4000),
-          text: kind === 'text' ? String(raw.text || raw.prompt || '').slice(0, 5000) : '',
+          w: finalKind === 'audio' ? 340 : (finalKind === 'text' ? 320 : 300),
+          h: finalKind === 'audio' ? 216 : (finalKind === 'text' ? 220 : 520),
+          prompt: finalKind === 'audio' ? '' : String(raw.prompt || '').slice(0, 4000),
+          text: finalKind === 'text' ? String(raw.text || raw.prompt || '').slice(0, 5000) : '',
           ratio,
           params: nodeParams,
-          subjectIds: Array.isArray(raw.subjectIds) ? raw.subjectIds.map(String).slice(0, 6) : [],
-          status: 'idle',
+          subjectIds: finalKind === 'audio' ? [] : (Array.isArray(raw.subjectIds) ? raw.subjectIds.map(String).slice(0, 6) : []),
+          status: finalKind === 'audio' && rawAsset ? 'done' : 'idle',
           statusText: '',
           assets: [],
           createdAt: Date.now(),
@@ -381,13 +420,11 @@ async function applyOps({ store, tasks, doc, ops, allowRun = false, logger = nul
           createdIds.named = createdIds.named || {};
           createdIds.named[String(customKey)] = node.id;
         }
-        if (raw.assetId) {
-          const asset = findAssetByPrefix(store, raw.assetId);
-          if (asset) {
-            const ref = { id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration, poster: asset.poster || '' };
-            node.assets = [ref];
-            node.activeAssetId = asset.id;
-          }
+        if (rawAsset) {
+          const ref = { id: rawAsset.id, kind: rawAsset.kind, w: rawAsset.w, h: rawAsset.h, duration: rawAsset.duration, name: rawAsset.name || '', poster: rawAsset.poster || '' };
+          node.assets = finalKind === 'audio' && rawAsset.kind !== 'audio' ? [] : [ref];
+          node.activeAssetId = node.assets.length ? rawAsset.id : '';
+          if (node.assets.length) node.status = 'done';
         }
         const fromList = Array.isArray(raw.from) ? raw.from : (raw.from ? [raw.from] : []);
         for (const f of fromList) ensureEdge(resolveNodeId(f), node.id);
@@ -398,7 +435,7 @@ async function applyOps({ store, tasks, doc, ops, allowRun = false, logger = nul
           }
         }
         changed = true;
-        results.push({ op, ok: true, id: node.id, nodeId: node.id, kind, message: `已新建「${node.title}」` });
+        results.push({ op, ok: true, id: node.id, nodeId: node.id, kind: node.kind, message: `已新建「${node.title}」` });
         continue;
       }
 
@@ -422,9 +459,24 @@ async function applyOps({ store, tasks, doc, ops, allowRun = false, logger = nul
         const fromNode = findNodeInDoc(doc, resolveNodeId(raw.from));
         const toNode = findNodeInDoc(doc, resolveNodeId(raw.to));
         if (!fromNode || !toNode) throw new Error('连线两端的节点没找到');
-        ensureEdge(fromNode.id, toNode.id);
+        let fNode = fromNode;
+        let tNode = toNode;
+        let note = '';
+        let check = checkEdgeDir(fNode, tNode);
+        if (!check.ok && check.canFlip && checkEdgeDir(toNode, fromNode).ok) {
+          fNode = toNode;
+          tNode = fromNode;
+          check = checkEdgeDir(fNode, tNode);
+          note = '图片生成用不上视频，已自动反过来连：图片给视频当参考';
+        }
+        if (!check.ok) throw new Error(check.msg || '这条连线不符合参考规则');
+        if (doc.edges.some((e) => e.from === fNode.id && e.to === tNode.id)) {
+          results.push({ op, ok: true, from: fNode.id, to: tNode.id, note: note || '这两个节点已经连着线了' });
+          continue;
+        }
+        if (!ensureEdge(fNode.id, tNode.id)) throw new Error('这条线会绕成一圈参考关系，没有连上');
         changed = true;
-        results.push({ op, ok: true, from: fromNode.id, to: toNode.id });
+        results.push({ op, ok: true, from: fNode.id, to: tNode.id, ...(note ? { note } : {}) });
         continue;
       }
 
@@ -509,15 +561,27 @@ async function applyOps({ store, tasks, doc, ops, allowRun = false, logger = nul
         if (!node) throw new Error('节点没找到');
         const asset = findAssetByPrefix(store, raw.assetId);
         if (!asset) throw new Error('素材没找到');
-        const ref = { id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration, poster: asset.poster || '' };
-        node.assets = Array.isArray(node.assets) ? node.assets : [];
-        if (raw.mode === 'replace' || raw.replace === true) node.assets = [ref];
-        else if (!node.assets.some((a) => a.id === asset.id)) node.assets.unshift(ref);
-        node.assets = node.assets.slice(0, MAX_RESULT_ASSETS);
-        if (raw.mode !== 'add') node.activeAssetId = asset.id;
+        const ref = { id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration, name: asset.name || '', poster: asset.poster || '' };
+        if (asset.kind === 'audio') {
+          node.kind = 'audio';
+          node.assets = [ref];
+          node.activeAssetId = asset.id;
+          node.ratio = 'auto';
+          node.params = { model: '', ratio: 'auto' };
+          node.w = 340;
+          node.h = 216;
+          node.status = 'done';
+          node.subjectIds = [];
+        } else {
+          node.assets = Array.isArray(node.assets) ? node.assets : [];
+          if (raw.mode === 'replace' || raw.replace === true) node.assets = [ref];
+          else if (!node.assets.some((a) => a.id === asset.id)) node.assets.unshift(ref);
+          node.assets = node.assets.slice(0, MAX_RESULT_ASSETS);
+          if (raw.mode !== 'add') node.activeAssetId = asset.id;
+        }
         node.updatedAt = Date.now();
         changed = true;
-        results.push({ op, ok: true, id: node.id, nodeId: node.id });
+        results.push({ op, ok: true, id: node.id, nodeId: node.id, kind: node.kind });
         continue;
       }
 

@@ -14,13 +14,222 @@ const { findTool: findMediaTool } = require('./video_preview');
 const FALLBACK_MODELS = require('./models_fallback.json');
 
 const ENSURE_REQ_JS = `
-if (!window.__hbReq) {
+if (!window.__hbReq || !window.__hbReq.c) {
+  window.__hbReq = null;
   const arr = self['chunk_@flow-web/desktop'];
   if (Array.isArray(arr) && typeof arr.push === 'function') {
-    try { arr.push([['hbp_' + Date.now()], {}, function (r) { window.__hbReq = r; }]); } catch (e) {}
+    try { arr.push([['hbp_' + Date.now()], {}, function (r) { if (r && r.c) window.__hbReq = r; }]); } catch (e) {}
   }
 }
 if (!window.__hbReq) throw new Error('HB_PAGE_LOADING: 豆包页面还在加载，请等几秒再试');
+
+window.__hbMod = (() => {
+  const refs = {};
+  const safeFnStr = (f) => { try { return Function.prototype.toString.call(f); } catch (e) { return ''; } };
+  const isObj = (v) => {
+    if (!v || (typeof v !== 'object' && typeof v !== 'function')) return false;
+    if (v === window || v === document || v === self) return false;
+    try {
+      const t = Object.prototype.toString.call(v);
+      if (/Window|Document|Element|HTML/.test(t)) return false;
+    } catch (e) {}
+    return true;
+  };
+  const scanExports = (exp, test) => {
+    if (!isObj(exp)) return null;
+    const cands = [exp];
+    try { if (exp.default && exp.default !== exp) cands.push(exp.default); } catch (e) {}
+    for (const obj of cands) {
+      if (!isObj(obj)) continue;
+      let keys = [];
+      try { keys = Object.keys(obj); } catch (e) { continue; }
+      for (const k of keys) {
+        try {
+          const v = obj[k];
+          if (!isObj(v)) continue;
+          const hit = test(v, k);
+          if (hit) return hit;
+        } catch (e) {}
+      }
+    }
+    return null;
+  };
+  const scanCache = (test) => {
+    const r = window.__hbReq;
+    const c = (r && r.c) || {};
+    for (const id of Object.keys(c)) {
+      const m = c[id];
+      if (!m) continue;
+      let exp = null;
+      try { exp = m.exports; } catch (e) { continue; }
+      const hit = scanExports(exp, test);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const scanAndLoad = (keyword, test, maxTry) => {
+    const r = window.__hbReq;
+    const arr = self['chunk_@flow-web/desktop'];
+    if (!Array.isArray(arr)) return null;
+    const seen = {};
+    const ids = [];
+    for (let i = 0; i < arr.length; i++) {
+      const it = arr[i];
+      if (!Array.isArray(it) || !it[1] || typeof it[1] !== 'object') continue;
+      const mods = it[1];
+      for (const mid of Object.keys(mods)) {
+        if (seen[mid]) continue;
+        seen[mid] = true;
+        if (r.c && r.c[mid]) continue;
+        let s = '';
+        try { s = safeFnStr(mods[mid]); } catch (e) {}
+        if (s && s.indexOf(keyword) !== -1) ids.push(mid);
+      }
+    }
+    const limit = Math.min(ids.length, maxTry || 10);
+    for (let i = 0; i < limit; i++) {
+      let exp = null;
+      try { exp = r(ids[i]); } catch (e) { continue; }
+      const hit = scanExports(exp, test);
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const cached = (key, resolver, validator) => {
+    try { const v = refs[key]; if (v && validator(v)) return Promise.resolve(v); } catch (e) {}
+    let out = null;
+    try { out = resolver(); } catch (e) { out = null; }
+    if (out === null || out === undefined) {
+      return Promise.reject(new Error('豆包创作接口还没加载好，在豆包工作里打开一次「创作」页或等几秒后再点重试'));
+    }
+    refs[key] = out;
+    return Promise.resolve(out);
+  };
+  const normUploadRes = (r) => {
+    if (!r || typeof r !== 'object') return r;
+    const ur = (r.uploadResult && typeof r.uploadResult === 'object') ? Object.assign({}, r.uploadResult) : {};
+    const tp = (r.task && r.task.params) || {};
+    if (!ur.Uri && !ur.uri) {
+      const u = r.Uri || r.uri || r.ImageUri || tp.uri || r.fileKey || '';
+      if (u) ur.Uri = u;
+    }
+    if (!ur.Vid && !ur.vid) {
+      const v = r.Vid || r.vid || tp.vid || tp.Vid || '';
+      if (v) ur.Vid = v;
+    }
+    return Object.assign({}, r, { uploadResult: ur });
+  };
+
+  return {
+    creativity() {
+      const test = (v) => (typeof v.GetCanvasWorkspace === 'function' ? v : null);
+      return cached('creativity', () => scanCache(test) || scanAndLoad('creativityApiService', test, 10),
+        (v) => typeof v.GetCanvasWorkspace === 'function');
+    },
+    videoInfo() {
+      const test = (v) => (typeof v.QueryVideoGenInfo === 'function' ? v : null);
+      return cached('videoInfo', () => scanCache(test) || scanAndLoad('QueryVideoGenInfo', test, 10),
+        (v) => typeof v.QueryVideoGenInfo === 'function');
+    },
+    credit() {
+      const test = (v) => (typeof v.AGWGetCreditNumAndOptionalTasks === 'function' ? v : null);
+      return cached('credit', () => scanCache(test) || scanAndLoad('AGWGetCreditNumAndOptionalTasks', test, 8),
+        (v) => typeof v.AGWGetCreditNumAndOptionalTasks === 'function');
+    },
+    async quota() {
+      const test = (v) => (typeof v.AGWGetSubscriptionQuotaSummary === 'function' ? v : null);
+      try {
+        return await cached('quota', () => scanCache(test) || scanAndLoad('AGWGetSubscriptionQuotaSummary', test, 8),
+          (v) => typeof v.AGWGetSubscriptionQuotaSummary === 'function');
+      } catch (e) { return null; }
+    },
+    actionBar() {
+      const test = (v) => (typeof v.AGWGetActionBarItemConf === 'function' ? v : null);
+      return cached('actionBar', () => scanCache(test) || scanAndLoad('AGWGetActionBarItemConf', test, 8),
+        (v) => typeof v.AGWGetActionBarItemConf === 'function');
+    },
+    resource() {
+      return cached('resource', () =>
+        scanCache((v, k) => (k === 'resourceApiService' && typeof v.GetFileURL === 'function' ? v : null))
+        || scanCache((v) => (typeof v.GetFileURL === 'function' ? v : null))
+        || scanAndLoad('GetFileURL', (v, k) => (k === 'resourceApiService' && typeof v.GetFileURL === 'function' ? v : null), 8),
+      (v) => typeof v.GetFileURL === 'function');
+    },
+    async uploadSvc() {
+      try { const s = refs.uploadSvc; if (s && typeof s.getUploader === 'function') return s; } catch (e) {}
+      const arr = self['chunk_@flow-web/desktop'];
+      if (!Array.isArray(arr)) throw new Error('上传服务还没准备好，稍等几秒再试');
+      const iocIds = [];
+      const seen = {};
+      for (let i = 0; i < arr.length; i++) {
+        const it = arr[i];
+        if (!Array.isArray(it) || !it[1]) continue;
+        for (const mid of Object.keys(it[1])) {
+          if (seen[mid]) continue;
+          seen[mid] = true;
+          let src = '';
+          try { src = safeFnStr(it[1][mid]); } catch (e) {}
+          if (src.indexOf('chat-ioc-manager: cannot bind empty service') !== -1) iocIds.push(mid);
+        }
+      }
+      for (const mid of iocIds) {
+        let exp = null;
+        try { exp = window.__hbReq(mid); } catch (e) { continue; }
+        if (!exp) continue;
+        let keys = [];
+        try { keys = Object.keys(exp); } catch (e) { continue; }
+        for (const k of keys) {
+          try {
+            const f = exp[k];
+            if (typeof f !== 'function') continue;
+            const fs = safeFnStr(f);
+            if (!fs.startsWith('async') || fs.indexOf('.load()') === -1 || fs.length >= 300) continue;
+            const svc = await f('attachmentUploadStoreService');
+            if (svc && typeof svc.getUploader === 'function' && typeof svc.initUploader === 'function') {
+              refs.uploadSvc = svc;
+              return svc;
+            }
+          } catch (e) {}
+        }
+      }
+      throw new Error('上传服务还没准备好，稍等几秒再试');
+    },
+    async uploadOpts() {
+      const test = (v) => (v && typeof v === 'object' && v.resourcePrepareUploadParams && v.useResourcePrepareUpload !== undefined ? v : null);
+      try {
+        return await cached('uploadOpts', () => scanCache(test) || scanAndLoad('resourcePrepareUploadParams', test, 10),
+          (v) => Boolean(v && v.resourcePrepareUploadParams));
+      } catch (e) { return null; }
+    },
+    uploadFile(uploader, file) {
+      return new Promise((resolve, reject) => {
+        const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : { abort() {}, signal: undefined };
+        let settled = false;
+        const done = (ok, val) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ok ? resolve(val) : reject(val);
+        };
+        const timer = setTimeout(() => {
+          try { ctrl.abort(); } catch (e) {}
+          done(false, new Error('文件上传超时，请检查网络后再试'));
+        }, 240000);
+        const cb = {
+          progress() {},
+          complete(r) { done(true, normUploadRes(r)); },
+          error(e) { done(false, e instanceof Error ? e : new Error((e && (e.message || (e.extra && e.extra.message))) || '文件上传失败')); },
+        };
+        const opts = {};
+        if (ctrl.signal) opts.signal = ctrl.signal;
+        Promise.resolve(uploader.upload(file, cb, opts)).then(
+          (r) => { if (r) done(true, normUploadRes(r)); },
+          (e) => done(false, e)
+        );
+      });
+    },
+  };
+})();
 `;
 
 const TOOL_DEFS = {
@@ -43,24 +252,194 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function humanizeError(err) {
-  const raw = String((err && (err.userMessage || err.message)) || err || '出了点问题');
-  const lower = raw.toLowerCase();
-  if (raw.includes('NEED_CONFIRM') || (err && err.code === 'NEED_CONFIRM')) return '还没有确认，所以没提交生成';
-  if (raw.includes('COMMERCE_FAIL') || raw.includes('paywall') || lower.includes('insufficient') || raw.includes('余额不足') || raw.includes('会员')) {
-    return '这个模型当前需要会员或点数不足，豆包没有扣费；可以换个模型或先去豆包开通后再试';
-  }
-  if (raw.includes('REVIEW_FAIL') || lower.includes('review') || raw.includes('审核')) return '内容审核没通过，换一下提示词或参考图再试';
-  if (raw.includes('NO_PAGE') || raw.includes('ECONNREFUSED') || raw.includes('fetch failed') || raw.includes('WebSocket')) {
-    return '没连上豆包工作，先打开豆包工作（保持普通聊天页开着），再点重试';
-  }
-  if (raw.includes('11903')) return '画布刚才被别的操作更新了一下，正在自动重试';
-  if (raw.includes('TOO_MANY_REFS')) return raw.replace(/^.*TOO_MANY_REFS[:：]?\s*/, '');
-  if (raw.length > 180) return raw.slice(0, 180);
-  return raw;
+const FAIL_CODE_NAMES = /^(COMMERCE_FAIL|REVIEW_FAIL|GENERATE_FAIL|COPYRIGHT_FAIL|PORTRAIT_FAIL|FAIL|FAILED|ERROR|UNKNOWN|UNKNOWN_ERROR|GENERATE_ERROR|TASK_FAILED|SUCCESS)$/i;
+
+function cleanFailText(val) {
+  if (val === undefined || val === null) return '';
+  let s = typeof val === 'string' ? val : (typeof val === 'number' ? String(val) : '');
+  s = s.trim();
+  if (!s) return '';
+  s = s.replace(/^(COMMERCE_FAIL|REVIEW_FAIL|GENERATE_FAIL|COPYRIGHT_FAIL|PORTRAIT_FAIL)\s*[:：]\s*/i, '').trim();
+  return s;
 }
 
-function ratioToSize(ratio, base = 360) {
+function isGenericFailText(text) {
+  const s = cleanFailText(text);
+  if (!s) return true;
+  if (FAIL_CODE_NAMES.test(s)) return true;
+  if (/^error[:：]?\s*\d*$/i.test(s) || /^code[=:\s]+\d+$/i.test(s)) return true;
+  const compact = s.replace(/[\s，。！!、：:（）()「」"'“”]/g, '');
+  return /^(抱歉)?(本次|这次|该次)?(视频|图片|图像|内容|任务|作品|生成任务)?(生成|创作|处理|执行)?(失败|没成功|出错|异常)(了)?(请)?(稍等|稍后|等会儿)?(重试|再试|再试一次|再试下|尝试一下|刷新重试)?(一下|吧)?$/.test(compact)
+    || /^(系统|服务|网络)(繁忙|异常|错误|开小差)(请)?(稍后再试|稍后重试|重试)?$/.test(compact)
+    || /^(抱歉)?操作失败(请)?(稍后)?重试$/.test(compact);
+}
+
+function isReadableFailReason(s) {
+  if (!s || s.length < 2 || isGenericFailText(s)) return false;
+  if (/^https?:\/\//i.test(s)) return false;
+  if (/^[A-Z0-9_:.\-]+$/.test(s) && !/[一-龥]/.test(s)) return false;
+  const core = s.replace(/(生成|创作|处理|执行)?(失败|出错|没成功)(了)?/g, '').replace(/[\s，。！!、：:请稍后再试重换一二下]/g, '');
+  if (core.length < 2 && !/版权|审核|敏感|肖像|额度|会员|超时|繁忙|参数|copyright|timeout/i.test(s)) return false;
+  return true;
+}
+
+function trimFailSnippet(text, maxLen = 110) {
+  let s = cleanFailText(text)
+    .replace(/^(非常抱歉|抱歉|很遗憾)[，,]\s*/, '')
+    .replace(/\s*\n+\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!s) return '';
+  if (s.length <= maxLen) return s;
+  const cut = s.slice(0, maxLen);
+  const lastStop = Math.max(cut.lastIndexOf('。'), cut.lastIndexOf('；'), cut.lastIndexOf('！'));
+  if (lastStop >= 30) return cut.slice(0, lastStop + 1);
+  return cut.slice(0, maxLen - 1) + '…';
+}
+
+function pickReplyFailureText(replyTexts) {
+  if (!Array.isArray(replyTexts) || !replyTexts.length) return '';
+  const candidates = [];
+  for (const item of replyTexts) {
+    const s = String(item || '').trim();
+    if (!s || s.length < 8 || s.length > 600) continue;
+    if (/正在思考|思考完成|正在生成|生成中|已为你生成|快来看|排队中|请稍候/.test(s) && !/失败|版权|审核|肖像|无法生成|未通过/.test(s)) continue;
+    if (!/版权|著作权|侵权|审核|违规|敏感|肖像|分身|人脸|冒充|伪造|无法生成|不能生成|暂时无法|未通过|没通过|失败|更换素材|调整描述|未消耗|内容规范|安全限制|不适合|授权/.test(s)) continue;
+    const parts = s.split(/(?<=[。！？!?；;])|\n+/).map((x) => x.trim()).filter(Boolean);
+    let merged = '';
+    for (const part of parts) {
+      if (/版权|著作权|侵权|审核|违规|敏感|肖像|分身|人脸|冒充|伪造|无法生成|不能生成|暂时无法|未通过|没通过|失败|更换素材|调整描述|未消耗|内容规范|安全限制|授权/.test(part)) {
+        merged += (merged && !/[。！？!?]$/.test(merged) ? '。' : '') + part;
+      }
+    }
+    const finalText = trimFailSnippet(merged || s, 120);
+    if (!finalText || isGenericFailText(finalText)) continue;
+    let score = 0;
+    if (/版权|著作权|copyright/.test(finalText)) score += 40;
+    if (/肖像|分身|人脸/.test(finalText)) score += 30;
+    if (/冒充|伪造/.test(finalText)) score += 25;
+    if (/审核|未通过|没通过|违规/.test(finalText)) score += 20;
+    if (/未消耗.*额度/.test(finalText)) score += 15;
+    if (finalText.length >= 20) score += 10;
+    candidates.push({ text: finalText, score });
+  }
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates.length ? candidates[0].text : '';
+}
+
+function describeGenerationFailure(input = {}, kind = 'video') {
+  const kindLabel = kind === 'video' ? '视频' : '图片';
+  const rawMsgs = [];
+  for (const m of (Array.isArray(input.messages) ? input.messages : [])) {
+    const s = cleanFailText(m);
+    if (s && !rawMsgs.includes(s)) rawMsgs.push(s);
+  }
+  const replyHit = cleanFailText(input.replyPick || '') || pickReplyFailureText(input.replyTexts);
+  const specifics = rawMsgs.filter(isReadableFailReason);
+  specifics.sort((a, b) => Number(/[一-龥]/.test(b)) - Number(/[一-龥]/.test(a)));
+  const pool = [];
+  if (replyHit) pool.push(replyHit);
+  for (const s of specifics) if (!pool.includes(s)) pool.push(s);
+
+  const codes = (Array.isArray(input.codes) ? input.codes : []).map((c) => String(c).toUpperCase()).filter(Boolean);
+  const allBlob = rawMsgs.concat(input.replyTexts || []).join(' ') + ' ' + codes.join(' ') + ' ' + replyHit;
+
+  const findInPool = (re) => pool.find((s) => re.test(s)) || '';
+
+  // 1. 版权限制：优先用上游/官方异步回复原话（保留「本次未消耗额度」等官方承诺）
+  if (/版权|著作权|侵权|未经授权|未授权|copyright|知识产权/i.test(allBlob)) {
+    const fromPool = findInPool(/版权|著作权|侵权|未经授权|未授权|copyright/i);
+    if (fromPool) {
+      let t = trimFailSnippet(fromPool, 120);
+      if (!/换|调整|更换|修改/.test(t) && t.length < 85) t += ' 换个角色叫法、去掉知名 IP 名或换张参考图再试';
+      return { category: 'copyright', text: t };
+    }
+    return { category: 'copyright', text: '可能涉及版权限制：提示词或参考图里有受保护的角色/形象，换角色叫法、去掉知名 IP 名或换张参考图再试' };
+  }
+
+  // 2. 真人肖像 / 分身认证
+  if (/肖像|分身|人脸.{0,6}(认证|限制|审核|保护)|真人.{0,6}(认证|分身|审核)|未认证.{0,4}(脸|人|肖像)|portrait|replica/i.test(allBlob)) {
+    const fromPool = findInPool(/肖像|分身|人脸|真人|portrait|replica/i);
+    if (fromPool) return { category: 'portrait', text: trimFailSnippet(fromPool, 115) };
+    return { category: 'portrait', text: '涉及真人肖像保护：参考图可能含没做分身认证的真人脸，去豆包认证分身或换非真人参考图' };
+  }
+
+  // 3. 冒充他人 / 伪造身份
+  if (/冒充|伪造身份|误导他人|impersonation/i.test(allBlob)) {
+    const fromPool = findInPool(/冒充|伪造|误导|impersonation/i);
+    if (fromPool) return { category: 'impersonation', text: trimFailSnippet(fromPool, 115) };
+    return { category: 'impersonation', text: '这段内容可能涉及冒充他人或伪造身份，豆包没让生成，换一下人物身份描述再试' };
+  }
+
+  // 4. 额度 / 会员 / 付费墙
+  const commerceHit = input.paywall || codes.some((c) => c.includes('COMMERCE')) || codes.includes('1') || /余额不足|点数不足|额度不足|次数不足|会员|付费|开通|insufficient|quota|payment/i.test(allBlob);
+  if (commerceHit) {
+    const fromPool = findInPool(/额度|次数|会员|开通|付费|余额|点数|quota|insufficient/i);
+    if (fromPool) return { category: 'commerce', text: trimFailSnippet(fromPool, 110) };
+    return { category: 'commerce', text: '生成额度不够或当前模型要会员（这次没扣费），去豆包「我的」看额度或换个模型再试' };
+  }
+
+  // 5. 内容审核 / 违规（区分「有具体原文」和「只有审核码」）
+  const reviewHit = codes.some((c) => c.includes('REVIEW')) || codes.includes('2') || /审核|违规|敏感|安全风险|内容规范|review|risk|audit/i.test(allBlob);
+  if (reviewHit) {
+    const fromPool = findInPool(/审核|违规|敏感|规范|风险|限制|安全|更换|调整|涉/i) || pool[0] || '';
+    if (fromPool && !/^(内容)?审核(未|没)?通过$/.test(fromPool)) {
+      let t = trimFailSnippet(fromPool, 110);
+      if (t.length < 12 && !/换|改|调整/.test(t)) t += '，换张参考图或改下提示词再试';
+      return { category: 'review', text: t };
+    }
+    return { category: 'review', text: '内容审核没通过，豆包没展开具体拦截点（常见是敏感词、冲突画面或参考图踩线）' };
+  }
+
+  // 6. 超时 / 繁忙 / 参数等明确具体原文：直接尊重上游说法
+  if (pool.length) {
+    return { category: 'upstream', text: trimFailSnippet(pool[0], 110) };
+  }
+
+  // 7. 上游确实只给了泛化失败提示：如实说明上游没给原因，绝不瞎编是版权
+  if (input.taskFailed || codes.some((c) => c.includes('GENERATE') || c === '3' || c.includes('FAIL'))) {
+    return {
+      category: 'generic',
+      text: `豆包只回了「生成失败」，没写具体原因（常见是版权角色、${kindLabel === '视频' ? '真人肖像' : '敏感画面'}或内容审核限制）`,
+    };
+  }
+  return {
+    category: 'generic',
+    text: kind === 'video'
+      ? '这次视频没生成出来，豆包没给具体原因（常见是版权角色、肖像或审核限制）'
+      : '这次图片没生成出来，豆包没给具体原因（常见是提示词审核或参考图限制）',
+  };
+}
+
+function humanizeError(err) {
+  if (err && typeof err.userMessage === 'string' && err.userMessage.trim()) return err.userMessage.trim();
+  const raw0 = String((err && err.message) || err || '出了点问题');
+  const codeHint = String((err && err.code) || '').toUpperCase();
+  const stripped = raw0.replace(/^(COMMERCE_FAIL|REVIEW_FAIL|GENERATE_FAIL|COPYRIGHT_FAIL|PORTRAIT_FAIL)\s*[:：]\s*/i, '').trim();
+  if (raw0.includes('NEED_CONFIRM') || codeHint === 'NEED_CONFIRM') return '还没有确认，所以没提交生成';
+  if (raw0.includes('NO_PAGE') || raw0.includes('ECONNREFUSED') || raw0.includes('fetch failed') || raw0.includes('WebSocket')) {
+    return '没连上豆包工作，先打开豆包工作（保持普通聊天页开着），再点重试';
+  }
+  if (raw0.includes('11903')) return '画布刚才被别的操作更新了一下，正在自动重试';
+  if (raw0.includes('TOO_MANY_REFS')) return raw0.replace(/^.*TOO_MANY_REFS[:：]?\s*/, '');
+
+  if (codeHint.includes('COMMERCE') || raw0.includes('COMMERCE_FAIL') || raw0.includes('paywall') || /insufficient|余额不足|点数不足|会员/i.test(raw0)) {
+    return describeGenerationFailure({ messages: [stripped], codes: ['COMMERCE_FAIL'], paywall: true }, 'video').text;
+  }
+  if (codeHint.includes('REVIEW') || raw0.includes('REVIEW_FAIL') || /review|审核/i.test(raw0)) {
+    return describeGenerationFailure({ messages: [stripped], codes: ['REVIEW_FAIL'] }, 'video').text;
+  }
+  if (codeHint.includes('COPYRIGHT') || codeHint.includes('PORTRAIT')) {
+    return describeGenerationFailure({ messages: [stripped], codes: [codeHint] }, 'video').text;
+  }
+  if (codeHint === 'GENERATE_FAIL' || raw0.includes('GENERATE_FAIL')) {
+    return describeGenerationFailure({ messages: [stripped], codes: ['GENERATE_FAIL'] }, 'video').text;
+  }
+  if (isGenericFailText(stripped)) {
+    return describeGenerationFailure({ messages: [stripped], codes: codeHint ? [codeHint] : [] }, 'video').text;
+  }
+  return stripped.length > 180 ? stripped.slice(0, 180) : stripped;
+}function ratioToSize(ratio, base = 360) {
   const m = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(String(ratio || ''));
   if (!m) return { width: base, height: Math.round(base * 4 / 3) };
   const w = Number(m[1]);
@@ -237,17 +616,16 @@ class DoubaoNativeBridge {
     }
     try {
       const info = await this.evaluate(`
-        const apiMod = window.__hbReq('ok');
+        const svc = await window.__hbMod.creativity();
         let remain = null, hasGen = false;
         try {
-          const q = await apiMod.S.QueryVideoGenInfo({});
+          const vi = await window.__hbMod.videoInfo();
+          const q = await vi.QueryVideoGenInfo({});
           const d = (q && q.data) ? q.data : q;
           if (d && d.remain_count !== undefined) remain = Number(d.remain_count);
           if (d && typeof d.has_generating_task === 'boolean') hasGen = d.has_generating_task;
-        } catch (e) {
-          return { serviceError: String(e && e.message || e).slice(0, 120) };
-        }
-        return { remain, hasGen, hasApi: Boolean(apiMod.creativityApiService) };
+        } catch (e) {}
+        return { remain, hasGen, hasApi: Boolean(svc) };
       `, [], 15000);
       let modelsInfo = { models: this.modelsCache.models || FALLBACK_MODELS, source: this.modelsCache.models ? this.modelsCache.source : 'fallback' };
       if (refreshModels || !this.modelsCache.models || Date.now() - this.modelsCache.fetchedAt > 30 * 60 * 1000) {
@@ -301,40 +679,39 @@ class DoubaoNativeBridge {
       return { ...this._creditsCache, fromCache: true };
     }
     const info = await this.evaluate(String.raw`
-      const okMod = window.__hbReq('ok');
       const out = {};
       const jobs = [];
       jobs.push((async () => {
         try {
-          const q = await okMod.S.QueryVideoGenInfo({});
+          const vi = await window.__hbMod.videoInfo();
+          const q = await vi.QueryVideoGenInfo({});
           out.video = (q && q.data) ? q.data : q;
         } catch (e) { out.videoErr = String(e && e.message || e).slice(0, 120); }
       })());
-      const cp = okMod.p || okMod;
-      if (cp && typeof cp.AGWGetCreditNumAndOptionalTasks === 'function') {
-        jobs.push((async () => {
-          try {
+      jobs.push((async () => {
+        try {
+          const cp = await window.__hbMod.credit();
+          if (cp && typeof cp.AGWGetCreditNumAndOptionalTasks === 'function') {
             const c = await cp.AGWGetCreditNumAndOptionalTasks({ need_tasks: false });
             out.credit = (c && c.data) ? c.data : c;
-          } catch (e) { out.creditErr = String(e && e.message || e).slice(0, 120); }
-        })());
-      }
-      if (okMod.u && typeof okMod.u.AGWGetSubscriptionQuotaSummary === 'function') {
-        jobs.push((async () => {
-          try {
-            const s = await okMod.u.AGWGetSubscriptionQuotaSummary({ product_line: 'membership' });
+          }
+          if (__args[0] && cp && typeof cp.AGWGetCreditUsageHistory === 'function') {
+            try {
+              const h = await cp.AGWGetCreditUsageHistory({ size: 15 });
+              out.hist = (h && h.data) ? h.data : h;
+            } catch (e) {}
+          }
+        } catch (e) { out.creditErr = String(e && e.message || e).slice(0, 120); }
+      })());
+      jobs.push((async () => {
+        try {
+          const qMod = await window.__hbMod.quota();
+          if (qMod && typeof qMod.AGWGetSubscriptionQuotaSummary === 'function') {
+            const s = await qMod.AGWGetSubscriptionQuotaSummary({ product_line: 'membership' });
             out.quota = (s && s.data) ? s.data : s;
-          } catch (e) {}
-        })());
-      }
-      if (__args[0] && cp && typeof cp.AGWGetCreditUsageHistory === 'function') {
-        jobs.push((async () => {
-          try {
-            const h = await cp.AGWGetCreditUsageHistory({ size: 15 });
-            out.hist = (h && h.data) ? h.data : h;
-          } catch (e) {}
-        })());
-      }
+          }
+        } catch (e) {}
+      })());
       await Promise.all(jobs);
       return out;
     `, [Boolean(detail)], 22000);
@@ -392,8 +769,8 @@ class DoubaoNativeBridge {
     }
     try {
       const parsed = await this.evaluate(`
-        const H = window.__hbReq('H8O');
-        const fn = H && H.M && H.M.AGWGetActionBarItemConf;
+        const M = await window.__hbMod.actionBar();
+        const fn = M && M.AGWGetActionBarItemConf;
         if (typeof fn !== 'function') throw new Error('找不到模型菜单接口');
         const base = { language_code: 'zh-CN', bot_id: '7338286299411103781', biz_param: { client_scene: 'canvas' } };
         const IMG_ITEM_ID = '50880019755909634';
@@ -550,16 +927,22 @@ class DoubaoNativeBridge {
     const hash = crypto.createHash('sha256');
     hash.update(fs.readFileSync(file));
     const ext = String(path.extname(file) || '').toLowerCase();
-    const mimeMap = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
+    const mimeMap = {
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+      '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
+      '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.ogg': 'audio/ogg', '.flac': 'audio/flac', '.aac': 'audio/aac',
+    };
     const kind = asset.kind === 'video' ? 'video' : (asset.kind === 'audio' ? 'audio' : 'image');
+    const rawName = String(asset.name || path.basename(file) || '素材').trim();
+    const fileName = path.extname(rawName) ? rawName : (path.basename(file) + (ext || (kind === 'audio' ? '.mp3' : '')));
     return {
       assetId,
       kind,
       file,
       size: stat.size,
-      name: path.basename(file),
+      name: fileName,
       ext,
-      mime: asset.mime || mimeMap[ext] || (kind === 'video' ? 'video/mp4' : 'image/png'),
+      mime: asset.mime || mimeMap[ext] || (kind === 'video' ? 'video/mp4' : (kind === 'audio' ? 'audio/mpeg' : 'image/png')),
       w: Number(asset.w) || 0,
       h: Number(asset.h) || 0,
       duration: Number(asset.duration) || 0,
@@ -571,11 +954,11 @@ class DoubaoNativeBridge {
     if (this.uploaders[kind]) return true;
     await this.evaluate(`
       const kind = __args[0];
-      const svc = await window.__hbReq('iNK').K('attachmentUploadStoreService');
+      const svc = await window.__hbMod.uploadSvc();
       if (!svc) throw new Error('上传服务还没准备好，稍等几秒再试');
       if (kind === 'video') {
-        const mediaOpts = window.__hbReq('Nz5').Y;
-        await svc.initUploader({ mediaUploaderOptions: mediaOpts });
+        const mediaOpts = await window.__hbMod.uploadOpts();
+        await svc.initUploader(mediaOpts ? { mediaUploaderOptions: mediaOpts } : {});
         const u = await svc.getUploader('video');
         if (!u) throw new Error('视频上传器初始化失败');
         window.__hbNativeUploaderVideo = u;
@@ -646,14 +1029,15 @@ class DoubaoNativeBridge {
             for (let j = i; j < end; j++) u8[j] = bin.charCodeAt(j);
           }
           const file = new File([u8], name, { type: box.mime || 'application/octet-stream' });
-          const svc = await window.__hbReq('iNK').K('attachmentUploadStoreService');
+          const svc = await window.__hbMod.uploadSvc();
           if (kind === 'video') {
             if (!window.__hbNativeUploaderVideo) {
-              await svc.initUploader({ mediaUploaderOptions: window.__hbReq('Nz5').Y });
+              const mediaOpts = await window.__hbMod.uploadOpts();
+              await svc.initUploader(mediaOpts ? { mediaUploaderOptions: mediaOpts } : {});
               window.__hbNativeUploaderVideo = await svc.getUploader('video');
             }
             const uploader = window.__hbNativeUploaderVideo;
-            const res = await window.__hbReq('G6M').T(uploader, file, null, () => {});
+            const res = await window.__hbMod.uploadFile(uploader, file);
             const ur = (res && res.uploadResult) || {};
             const vid = String(res?.Vid || res?.vid || ur.Vid || ur.vid || res?.data?.Vid || res?.data?.vid || '').trim();
             if (!vid) throw new Error('视频上传没有返回 vid');
@@ -664,17 +1048,19 @@ class DoubaoNativeBridge {
               height: Number(meta.Height || meta.height || 0),
             };
           }
+
           if (!window.__hbNativeUploaderImage) {
             window.__hbNativeUploaderImage = await svc.getUploader('image');
           }
           const uploader = window.__hbNativeUploaderImage;
-          const res = await window.__hbReq('G6M').T(uploader, file, null, () => {});
+          const res = await window.__hbMod.uploadFile(uploader, file);
           const ur = (res && res.uploadResult) || (res && res.data && res.data.uploadResult) || {};
           const uri = String(ur.Uri || ur.ImageUri || res?.Uri || res?.ImageUri || res?.uri || res?.oid || '').trim();
           if (!uri) throw new Error('图片上传没有返回 uri');
           let url = '';
           try {
-            const r = await window.__hbReq('yCD').resourceApiService.GetFileURL({ uris: [uri], type: 'image', format: 'png', expire_second: 3600 });
+            const rs = await window.__hbMod.resource();
+            const r = await rs.GetFileURL({ uris: [uri], type: 'image', format: 'png', expire_second: 3600 });
             const d = (r && r.data) ? r.data : r;
             const list = (d && (d.file_urls || d.fileUrls)) || [];
             const first = list[0] || {};
@@ -749,7 +1135,7 @@ class DoubaoNativeBridge {
     const convId = this.state.conversationId;
     if (wsId && convId) {
       const ok = await this.evaluate(`
-        const svc = window.__hbReq('ok').creativityApiService;
+        const svc = await window.__hbMod.creativity();
         try {
           const r = await svc.GetCanvasWorkspace({ req: { conversation_id: String(__args[1]), canvas_workspace_id: __args[0] } });
           if (r && r.code !== undefined && Number(r.code) !== 0) return false;
@@ -762,7 +1148,7 @@ class DoubaoNativeBridge {
       if (ok) return { canvasWorkspaceId: wsId, conversationId: convId };
     }
     const created = await this.evaluate(`
-      const svc = window.__hbReq('ok').creativityApiService;
+      const svc = await window.__hbMod.creativity();
       const title = __args[0];
       const r = await svc.CreateCanvasWorkspace({
         req: { title, create_new_conversation: true }
@@ -968,7 +1354,7 @@ class DoubaoNativeBridge {
         try {
           const out = await this.evaluate(`
             const args = __args[0];
-            const svc = window.__hbReq('ok').creativityApiService;
+            const svc = await window.__hbMod.creativity();
             const wsId = args.wsId, convId = args.convId;
             const unwrap = (r) => {
               if (r && r.code !== undefined && r.code !== null && Number(r.code) !== 0) {
@@ -1087,29 +1473,49 @@ class DoubaoNativeBridge {
             const bi = data.binding_item || data.biding_item || data.item || null;
             const gt = (data.gen_task_info) || (bi && bi.asset && bi.asset.gen_task_info) || (ts && ts.gen_task_info) || {};
             const gcode = (gt.code !== undefined && gt.code !== null && gt.code !== '') ? Number(gt.code) : null;
-            const errMsgOf = () => String(gt.message || ts?.message || ts?.result_message || data.message || data.msg || '');
+            const cleanS = (v) => (typeof v === 'string' && v.trim()) ? v.trim() : '';
+            const pushM = (arr, v) => { const s = cleanS(v); if (s && s.length < 600 && !arr.includes(s)) arr.push(s); };
+            const messages = [];
+            for (const obj of [gt, ts, data, (bi && bi.asset) || {}]) {
+              if (!obj || typeof obj !== 'object') continue;
+              for (const k of ['result_message', 'error_message', 'fail_reason', 'fail_msg', 'errorMessage', 'failMessage', 'reason']) pushM(messages, obj[k]);
+            }
+            for (const obj of [gt, ts, data]) {
+              if (!obj || typeof obj !== 'object') continue;
+              pushM(messages, obj.message);
+              pushM(messages, obj.msg);
+            }
+            const miRaw = (ts && (ts.message_info || ts.messageInfo)) || (gt && (gt.message_info || gt.messageInfo)) || data.message_info || data.messageInfo || null;
+            const messageInfo = miRaw && typeof miRaw === 'object' ? {
+              conversation_id: String(miRaw.conversation_id || miRaw.conversationId || convId || ''),
+              message_id: String(miRaw.message_id || miRaw.messageId || miRaw.id || ''),
+            } : null;
+            const codes = [];
+            if (gcode !== null && Number.isFinite(gcode)) codes.push(String(gcode));
+            if (gt.code !== undefined && gt.code !== null && gt.code !== '') codes.push(String(gt.code).toUpperCase());
+            if (ts && ts.result_code !== undefined && ts.result_code !== null && ts.result_code !== '' && Number(ts.result_code) !== 0) codes.push(String(ts.result_code));
+            const taskFailed = Boolean(ts && (Number(ts.task_status) === 4 || String(ts.task_status).toUpperCase() === 'FAILED' || String(ts.task_status).toUpperCase() === 'FAIL'));
+            const paywallHit = Boolean(data.paywall || (ts && ts.paywall));
 
-            if (data.paywall || (ts && ts.paywall) || gcode === 1 || String(gt.code).toUpperCase() === 'COMMERCE_FAIL') {
-              const err = new Error('COMMERCE_FAIL: ' + errMsgOf());
-              err.code = 'COMMERCE_FAIL';
-              throw err;
-            }
-            if (gcode === 2 || String(gt.code).toUpperCase() === 'REVIEW_FAIL') {
-              const err = new Error('REVIEW_FAIL: ' + errMsgOf());
-              err.code = 'REVIEW_FAIL';
-              throw err;
-            }
-            if (gcode === 3 || (ts && Number(ts.task_status) === 4) || String(gt.code).toUpperCase() === 'GENERATE_FAIL') {
-              const err = new Error('GENERATE_FAIL: ' + (errMsgOf() || '任务直接失败'));
-              err.code = 'GENERATE_FAIL';
-              throw err;
-            }
+            let failCode = '';
+            if (paywallHit || gcode === 1 || String(gt.code).toUpperCase() === 'COMMERCE_FAIL') failCode = 'COMMERCE_FAIL';
+            else if (gcode === 2 || String(gt.code).toUpperCase() === 'REVIEW_FAIL') failCode = 'REVIEW_FAIL';
+            else if (gcode === 3 || taskFailed || String(gt.code).toUpperCase() === 'GENERATE_FAIL') failCode = 'GENERATE_FAIL';
 
             const realItemId = String(
               (bi && bi.id) || (ts && (ts.item_id || ts.itemId)) || data.item_id || data.itemId || args.itemId
             );
             return {
               mock: false,
+              ok: failCode ? false : true,
+              failCode,
+              failPayload: failCode ? {
+                messages,
+                codes: failCode && !codes.includes(failCode) ? [failCode, ...codes] : codes,
+                paywall: paywallHit,
+                taskFailed,
+                messageInfo,
+              } : null,
               requestId: args.requestId,
               itemId: realItemId,
               inputItemId: args.itemId,
@@ -1117,6 +1523,7 @@ class DoubaoNativeBridge {
               conversationId: convId,
               kind: args.kind,
               tool: args.tool,
+              messageInfo,
               taskSnapshot: ts,
               acceptedBindingItem: bi,
             };
@@ -1140,19 +1547,25 @@ class DoubaoNativeBridge {
             tool: opts.tool || '',
             toolExtra: built.toolExtra || null,
           }], 90000);
+          if (out && out.ok === false) {
+            const fp = out.failPayload || {};
+            const kindName = (opts.kind || out.kind || 'video') === 'image' ? 'image' : 'video';
+            throw await this._makeFailureError({
+              messages: fp.messages || [],
+              codes: fp.codes || [out.failCode || 'GENERATE_FAIL'],
+              paywall: Boolean(fp.paywall),
+              taskFailed: Boolean(fp.taskFailed),
+              messageInfo: fp.messageInfo || out.messageInfo || null,
+              conversationId: out.conversationId || container.conversationId || '',
+            }, kindName);
+          }
           return out;
         } catch (err) {
           lastErr = err;
-          if (err && err.code === 'COMMERCE_FAIL') {
-            err.message = humanizeError(err);
-            throw err;
-          }
-          if (err && err.code === 'REVIEW_FAIL') throw err;
-          if (err && err.code === 'GENERATE_FAIL') throw err;
+          if (err && err.userMessage) throw err;
           const msg = String(err && err.message || err);
-          if (/COMMERCE_FAIL|paywall|余额不足|会员/i.test(msg)) {
-            err.code = 'COMMERCE_FAIL';
-            throw err;
+          if (/COMMERCE_FAIL|paywall/i.test(msg)) {
+            throw await this._makeFailureError({ messages: [msg], codes: ['COMMERCE_FAIL'], paywall: true }, opts.kind || 'video');
           }
           if (/11903|version.*conflict|版本.*冲突/i.test(msg)) {
             await sleep(600 * (attempt + 1));
@@ -1173,6 +1586,148 @@ class DoubaoNativeBridge {
     return next;
   }
 
+  async _makeFailureError(rawInfo = {}, kind = 'video') {
+    const messages = Array.isArray(rawInfo.messages) ? rawInfo.messages.filter(Boolean) : [];
+    const codes = Array.isArray(rawInfo.codes) ? rawInfo.codes.map((c) => String(c)) : [];
+    const paywall = Boolean(rawInfo.paywall);
+    const taskFailed = Boolean(rawInfo.taskFailed);
+    const isCancelled = typeof rawInfo.isCancelled === 'function' ? rawInfo.isCancelled : () => false;
+
+    let desc = describeGenerationFailure({ messages, codes, paywall, taskFailed }, kind);
+    const mi = rawInfo.messageInfo && typeof rawInfo.messageInfo === 'object' ? rawInfo.messageInfo : null;
+    const mid = mi ? String(mi.message_id || mi.messageId || mi.id || '') : '';
+    const convId = String((mi && (mi.conversation_id || mi.conversationId)) || rawInfo.conversationId || '');
+
+    // 卡片字段只给了笼统失败提示时，去豆包异步回复消息里补拉官方解释（最多补两次，间隔 2.5 秒）
+    const needMore = desc.category === 'generic' || desc.category === 'review';
+    if (needMore && mid) {
+      for (let i = 0; i < 2; i++) {
+        if (isCancelled()) break;
+        const replyTexts = await this._fetchAsyncReplyTexts(convId, mid).catch(() => []);
+        if (Array.isArray(replyTexts) && replyTexts.length) {
+          const picked = pickReplyFailureText(replyTexts);
+          if (picked) {
+            desc = describeGenerationFailure({ messages: [picked, ...messages], codes, paywall, taskFailed, replyTexts }, kind);
+            break;
+          }
+        }
+        if (i === 0) await sleep(2500);
+      }
+    }
+
+    const err = new Error(desc.text);
+    err.userMessage = desc.text;
+    err.failCategory = desc.category;
+    err.code = ({
+      copyright: 'COPYRIGHT_FAIL',
+      review: 'REVIEW_FAIL',
+      commerce: 'COMMERCE_FAIL',
+      portrait: 'PORTRAIT_FAIL',
+      impersonation: 'REVIEW_FAIL',
+    })[desc.category] || 'GENERATE_FAIL';
+    return err;
+  }
+
+  async _fetchAsyncReplyTexts(convId, messageId) {
+    const conv = String(convId || '').trim();
+    const mid = String(messageId || '').trim();
+    if (!mid) return [];
+    const texts = await this.evaluate(`
+      try {
+        const targetMid = String(__args[1] || '');
+        let convId = String(__args[0] || '');
+        const c = (window.__hbReq && window.__hbReq.c) || {};
+        let svc = null;
+        for (const id of Object.keys(c)) {
+          try {
+            const exp = c[id] && c[id].exports;
+            if (!exp || typeof exp !== 'object') continue;
+            for (const k of Object.keys(exp)) {
+              const cand = exp[k];
+              if (cand && typeof cand === 'object' && typeof cand.request === 'function' && typeof cand.genBaseURL === 'function') { svc = cand; break; }
+            }
+            if (svc) break;
+          } catch (e) {}
+        }
+        if (!svc) return [];
+
+        const out = [];
+        const pullFromMsg = (m) => {
+          if (!m || typeof m !== 'object') return;
+          let blocks = [];
+          try { blocks = typeof m.content === 'string' ? JSON.parse(m.content) : m.content; } catch (e) {}
+          if (!Array.isArray(blocks)) return;
+          for (const b of blocks) {
+            if (!b || typeof b !== 'object') continue;
+            if (b.block_type !== undefined && Number(b.block_type) !== 10000) continue;
+            const cands = [b.content_v2, b.content];
+            for (const raw of cands) {
+              if (!raw) continue;
+              if (typeof raw === 'string') {
+                try {
+                  const o = JSON.parse(raw);
+                  const t = o && (o.text || (o.text_block && o.text_block.text));
+                  if (typeof t === 'string' && t.trim()) { if (!out.includes(t.trim())) out.push(t.trim()); break; }
+                } catch (e) {
+                  const t = raw.trim();
+                  if (t.length >= 8 && t.indexOf('{') !== 0 && !out.includes(t)) { out.push(t); break; }
+                }
+              } else if (typeof raw === 'object') {
+                const t = raw.text || (raw.text_block && raw.text_block.text);
+                if (typeof t === 'string' && t.trim() && !out.includes(t.trim())) { out.push(t.trim()); break; }
+              }
+            }
+          }
+        };
+        const pushMsgs = (arr) => { if (Array.isArray(arr)) for (const m of arr) pushFromMsg(m); };
+
+        if (convId && typeof svc.LatestMessageList === 'function') {
+          try {
+            const lr = await svc.LatestMessageList({ request_list: [{ conversation_id: convId, batch_size: 30 }] });
+            const ld = (lr && lr.data) ? lr.data : lr;
+            const mm = (ld && ld.message_map) || {};
+            const rm = (ld && ld.regen_map) || {};
+            const pool = [];
+            const pushTo = (dst, arr) => { if (Array.isArray(arr)) dst.push(...arr); };
+            for (const k of Object.keys(mm)) pushTo(pool, mm[k]);
+            for (const k of Object.keys(rm)) {
+              const v = rm[k];
+              if (Array.isArray(v)) {
+                for (const item of v) { if (Array.isArray(item)) pool.push(...item); else pool.push(item); }
+              } else pool.push(v);
+            }
+            const matched = pool.filter((m) => m && (String(m.message_id || '') === targetMid || String(m.reply_id || '') === targetMid));
+            for (const m of matched) pullFromMsg(m);
+            if (!out.length && matched.length) {
+              const rids = new Set(matched.map((m) => String(m.reply_id || '')).filter((x) => x && x !== '0'));
+              for (const m of pool) if (m && rids.has(String(m.reply_id || ''))) pullFromMsg(m);
+            }
+          } catch (e) {}
+        }
+
+        if (!out.length) {
+          const bodies = [];
+          if (convId) bodies.push({ message_id: targetMid, conversation_id: convId });
+          try {
+            const r = await svc.request({ url: svc.genBaseURL('/alice/message/get_reply'), method: 'POST', data: bodies[0] || { message_id: targetMid } });
+            const rd = (r && r.data) ? r.data : r;
+            pushMsgs(rd && rd.message_list);
+            const regen = (rd && rd.regen_list) || [];
+            if (Array.isArray(regen)) {
+              for (const g of regen) {
+                if (Array.isArray(g)) pushMsgs(g);
+                else if (g && typeof g === 'object') { for (const k of Object.keys(g)) pushMsgs(g[k]); }
+              }
+            }
+          } catch (e) {}
+        }
+        return out.slice(0, 20);
+      } catch (e) {
+        return [];
+      }
+    `, [conv, mid], 12000).catch(() => []);
+    return Array.isArray(texts) ? texts : [];
+  }
   async waitResult(submitResult, opts = {}) {
     const kind = opts.kind || submitResult.kind || 'image';
     const timeoutMs = Number(opts.timeoutMs) || (kind === 'video' ? 25 * 60 * 1000 : 8 * 60 * 1000);
@@ -1246,20 +1801,23 @@ class DoubaoNativeBridge {
         return await this._collectDownloads(state.item || state, kind, opts);
       }
       if (state.status === 'fail' || state.status === 'offline') {
+        const fi = state.failInfo || {};
         const code = String(state.code || '').toUpperCase();
-        if (code.includes('COMMERCE') || state.paywall) {
-          const err = new Error(humanizeError(new Error('COMMERCE_FAIL')));
-          err.code = 'COMMERCE_FAIL';
-          throw err;
-        }
-        if (code.includes('REVIEW')) {
-          const err = new Error(humanizeError(new Error('REVIEW_FAIL')));
-          err.code = 'REVIEW_FAIL';
-          throw err;
-        }
-        const err = new Error(String(state.message || '生成失败了，豆包没返回具体原因，换张参考图或改下提示词再试'));
-        err.code = 'GENERATE_FAIL';
-        throw err;
+        const messages = Array.isArray(fi.messages) ? fi.messages.slice() : [];
+        if (state.message && !messages.includes(String(state.message))) messages.push(String(state.message));
+        if (state.status === 'offline') messages.push('审核下架 offline');
+        const codes = Array.isArray(fi.codes) ? fi.codes.slice() : [];
+        if (code && !codes.map((c) => String(c).toUpperCase()).includes(code)) codes.push(code);
+        const failErr = await this._makeFailureError({
+          messages,
+          codes,
+          paywall: Boolean(state.paywall || fi.paywall),
+          taskFailed: Boolean(fi.taskFailed),
+          messageInfo: fi.messageInfo || submitResult.messageInfo || null,
+          conversationId: submitResult.conversationId || '',
+          isCancelled,
+        }, kind);
+        throw failErr;
       }
       const fakeProg = kind === 'video' ? Math.min(90, 5 + Math.round(elapsedSec / 12)) : Math.min(90, 8 + Math.round(elapsedSec / 2.5));
       const text = state.status === 'init' || state.status === 'queued'
@@ -1275,7 +1833,7 @@ class DoubaoNativeBridge {
 
   async _readItemAsset(submitResult, opts = {}) {
     return this.evaluate(`
-      const svc = window.__hbReq('ok').creativityApiService;
+      const svc = await window.__hbMod.creativity();
       const wsId = __args[0], convId = __args[1], itemId = __args[2], inputItemId = __args[3], reqId = __args[4], multiResult = __args[5] === true;
       const r = await svc.GetCanvasWorkspace({ req: { conversation_id: String(convId), canvas_workspace_id: wsId } });
       const d = (r && r.data && typeof r.data === 'object') ? r.data : r;
@@ -1314,6 +1872,46 @@ class DoubaoNativeBridge {
       }
       if (!found) return { status: 'waiting' };
 
+      const pushStr = (arr, v) => {
+        if (typeof v === 'string' && v.trim()) {
+          const s = v.trim();
+          if (s.length < 600 && !arr.includes(s)) arr.push(s);
+        }
+      };
+      const collectObjMsgs = (obj, out, keys) => {
+        if (!obj || typeof obj !== 'object') return;
+        for (const k of keys) pushStr(out, obj[k]);
+        for (const ek of ['extras', 'extra', 'ext']) {
+          const ex = obj[ek];
+          if (!ex) continue;
+          let exo = ex;
+          if (typeof ex === 'string') {
+            if (ex.trim().indexOf('{') !== 0) continue;
+            try { exo = JSON.parse(ex); } catch (e) { continue; }
+          }
+          if (exo && typeof exo === 'object') {
+            for (const k of ['result_message', 'error_message', 'fail_reason', 'fail_msg', 'reason', 'error_msg', 'msg', 'message']) pushStr(out, exo[k]);
+          }
+        }
+      };
+      const hasRealMedia = (it, a, kindIsVideo) => {
+        const vi = a.video_info || a.videoInfo || a.video || {};
+        const vid = String(it.vid || a.vid || vi.vid || vi.video_id || '').trim();
+        if (kindIsVideo || it.type === 2 || a.type === 2) {
+          return Boolean(vid || vi.download_url || vi.play_url || vi.main_url || vi.url || a.download_url || a.play_url);
+        }
+        const ii = a.image_info || a.imageInfo || a.image || {};
+        const key = String(ii.image_uri || ii.key || '').trim();
+        return Boolean(key || a.uri || a.url || a.download_url || ii.image_ori || ii.image_ori_raw || ii.image_preview || ii.image_thumb);
+      };
+      const messageInfoOf = (it, a, gt, ts) => {
+        const mi = (gt && (gt.message_info || gt.messageInfo)) || (ts && (ts.message_info || ts.messageInfo)) || a.message_info || it.message_info || null;
+        if (!mi || typeof mi !== 'object') return null;
+        const mid = String(mi.message_id || mi.messageId || mi.id || '');
+        if (!mid) return null;
+        return { conversation_id: String(mi.conversation_id || mi.conversationId || ''), message_id: mid };
+      };
+
       const statusOf = (it) => {
         const a = it.asset || {};
         const gt = a.gen_task_info || a.task_info || it.gen_task_info || it.task_info || {};
@@ -1327,36 +1925,66 @@ class DoubaoNativeBridge {
         }
 
         const rawA = (a.status !== undefined && a.status !== null && a.status !== '') ? a.status : null;
+        const isOffline = rawA === 'offline' || (rawA !== null && rawA !== '' && Number(rawA) === 4 && rawA !== true);
         let st = 'running';
         if (rawA !== null) {
           const n = Number(rawA);
           if (rawA === 'success' || n === 2) st = 'success';
-          else if (rawA === 'fail' || n === 3) st = 'fail';
-          else if (rawA === 'offline' || n === 4) st = 'running';
+          else if (rawA === 'fail' || rawA === 'failed' || n === 3) st = 'fail';
+          else if (isOffline) st = 'fail';
           else if (rawA === 'reviewing' || n === 5) st = 'running';
           else if (rawA === 'generating' || n === 1) st = 'running';
           else if (rawA === 'init' || n === 0) st = 'init';
           else st = String(rawA);
+        }
+
+        const taskStRaw = ts.task_status !== undefined ? ts.task_status : ts.taskStatus;
+        const taskSt = Number(taskStRaw);
+        const taskStStr = String(taskStRaw || '').toUpperCase();
+        const taskFailed = taskSt === 4 || taskStStr === 'FAILED' || taskStStr === 'FAIL' || taskStStr === 'ERROR';
+        const tsResultCode = (ts.result_code !== undefined && ts.result_code !== null && ts.result_code !== '') ? Number(ts.result_code) : 0;
+
+        const msgs = [];
+        // 先收「原因型字段」，再收普通 message 字段，避免笼统的 message 盖住具体 result_message
+        for (const obj of [gt, ts, a, it]) collectObjMsgs(obj, msgs, ['result_message', 'error_message', 'fail_reason', 'fail_msg', 'errorMessage', 'failMessage', 'reason']);
+        for (const obj of [gt, ts, a, it]) {
+          if (!obj || typeof obj !== 'object') continue;
+          pushStr(msgs, obj.message);
+          pushStr(msgs, obj.msg);
+        }
+
+        const codes = [];
+        if (Number.isFinite(rawCode)) codes.push(String(rawCode));
+        if (gt.code !== undefined && gt.code !== null && gt.code !== '') codes.push(String(gt.code).toUpperCase());
+        if (Number.isFinite(tsResultCode) && tsResultCode !== 0) codes.push(String(tsResultCode));
+        if (code && !codes.includes(code)) codes.push(code);
+        if (isOffline && code !== 'COMMERCE_FAIL' && code !== 'REVIEW_FAIL') codes.push('REVIEW_FAIL');
+
+        const kindIsVideo = (it.type === 2 || a.type === 2 || Boolean(a.video_info || a.videoInfo));
+        const mediaOk = hasRealMedia(it, a, kindIsVideo);
+
+        // 失败后隔几分钟服务端可能把 task_snapshot 清掉、只留下 asset_key 为 task: 且无下载地址的空占位卡；明确还在跑的不算。
+        const taskStillRunning = taskSt === 1 || taskSt === 5 || taskStStr === 'RUNNING' || taskStStr === 'QUEUED' || taskStStr === 'PENDING' || rawA === 'generating' || rawA === 'reviewing';
+        const staleTaskAsset = !mediaOk && String(a.asset_key || a.assetKey || '').indexOf('task:') === 0 && !taskStillRunning;
+        if (code === 'COMMERCE_FAIL' || code === 'REVIEW_FAIL' || code === 'GENERATE_FAIL' || (Number.isFinite(rawCode) && rawCode !== 0) || taskFailed || (Number.isFinite(tsResultCode) && tsResultCode !== 0) || isOffline || st === 'fail' || staleTaskAsset) {
+          st = 'fail';
+        } else if (mediaOk && (rawA === 'success' || Number(rawA) === 2 || taskSt === 3 || code === 'SUCCESS')) {
+          st = 'success';
+        } else if (st === 'init') {
+          st = 'waiting';
         } else {
           st = 'running';
         }
 
-        // 官方判定失败只看 gen_task_info.code 非 0 或 task_snapshot.task_status === 4(FAILED)
-        const taskSt = Number(ts.task_status !== undefined ? ts.task_status : NaN);
-        if (code === 'COMMERCE_FAIL' || code === 'REVIEW_FAIL' || code === 'GENERATE_FAIL' || (Number.isFinite(rawCode) && rawCode !== 0) || taskSt === 4) {
-          st = 'fail';
-        } else {
-          const hasImg = Boolean((a.image_info && (a.image_info.image_uri || a.image_info.key || a.image_info.image_ori)) || a.uri);
-          const hasVid = Boolean((a.video_info && (a.video_info.vid || a.video_info.download_url)) || a.vid || it.vid);
-          if (st === 'success' || (taskSt === 3 && (hasImg || hasVid)) || (code === 'SUCCESS' && (hasImg || hasVid))) {
-            st = 'success';
-          } else if (st === 'init') {
-            st = 'waiting';
-          } else {
-            st = 'running';
-          }
-        }
-        return { st, code, gt, a };
+        const paywall = Boolean(ts.paywall || gt.paywall || a.paywall);
+        const failInfo = {
+          messages: msgs,
+          codes: codes.filter((c) => c !== 'SUCCESS' && c !== '0'),
+          paywall,
+          taskFailed,
+          messageInfo: messageInfoOf(it, a, gt, ts),
+        };
+        return { st, code, gt, a, paywall, message: msgs[0] || '', failInfo };
       };
       const toWrap = (it) => ({
         id: it.id,
@@ -1367,12 +1995,12 @@ class DoubaoNativeBridge {
 
       if (!multiResult) {
         const info = statusOf(found);
-        const paywall = Boolean((found.task_snapshot && found.task_snapshot.paywall) || (info.gt.paywall));
         return {
           status: info.st || 'waiting',
           code: info.code,
-          paywall,
-          message: String(info.gt.message || info.a.message || found.message || ''),
+          paywall: Boolean(info.paywall),
+          message: info.message || '',
+          failInfo: info.failInfo || null,
           item: toWrap(found),
         };
       }
@@ -1457,12 +2085,25 @@ class DoubaoNativeBridge {
           successItems: successList,
         };
       }
-      const firstFail = infos.find((x) => x.info.code || x.info.gt.message) || infos[0];
+      const firstFail = infos.find((x) => x.info.st === 'fail') || infos.find((x) => x.info.code && x.info.code !== 'SUCCESS') || infos[0];
+      const mergedMsgs = [];
+      for (const x of infos) {
+        if (x.info.st === 'fail' && x.info.failInfo) for (const m of x.info.failInfo.messages) if (!mergedMsgs.includes(m)) mergedMsgs.push(m);
+      }
+      if (!mergedMsgs.length && firstFail && firstFail.info.message) mergedMsgs.push(firstFail.info.message);
+      const mergedCodes = (firstFail && firstFail.info.failInfo) ? firstFail.info.failInfo.codes : (firstFail ? [firstFail.info.code] : []);
       return {
-        status: anyPaywall ? 'fail' : (firstFail ? firstFail.info.st : 'fail'),
-        code: firstFail ? firstFail.info.code : 'GENERATE_FAIL',
-        paywall: anyPaywall,
-        message: String((firstFail && (firstFail.info.gt.message || firstFail.info.a.message || firstFail.it.message)) || '拆图层没有出结果，换一张图再试'),
+        status: anyPaywall || (firstFail && firstFail.info.st === 'fail') ? 'fail' : (firstFail ? firstFail.info.st : 'fail'),
+        code: firstFail ? (firstFail.info.code || 'GENERATE_FAIL') : 'GENERATE_FAIL',
+        paywall: anyPaywall || Boolean(firstFail && firstFail.info.paywall),
+        message: String(mergedMsgs[0] || '这次没生成出来，豆包没给具体原因'),
+        failInfo: {
+          messages: mergedMsgs,
+          codes: mergedCodes,
+          paywall: Boolean(anyPaywall || (firstFail && firstFail.info.paywall)),
+          taskFailed: Boolean(firstFail && firstFail.info.failInfo && firstFail.info.failInfo.taskFailed),
+          messageInfo: (firstFail && firstFail.info.failInfo && firstFail.info.failInfo.messageInfo) || null,
+        },
         item: toWrap(firstFail ? firstFail.it : found),
       };
     `, [submitResult.canvasWorkspaceId, submitResult.conversationId, submitResult.itemId, submitResult.inputItemId || '', submitResult.requestId, opts.multiResult === true], 30000);
@@ -1544,7 +2185,8 @@ class DoubaoNativeBridge {
 
   async _refreshImageUrl(uri) {
     return this.evaluate(`
-      const r = await window.__hbReq('yCD').resourceApiService.GetFileURL({ uris: [__args[0]], type: 'image', format: 'png', expire_second: 3600 });
+      const rs = await window.__hbMod.resource();
+      const r = await rs.GetFileURL({ uris: [__args[0]], type: 'image', format: 'png', expire_second: 3600 });
       const d = (r && r.data) ? r.data : r;
       const first = ((d && (d.file_urls || d.fileUrls)) || [])[0] || {};
       return first.main_url || first.back_url || '';
@@ -1553,26 +2195,28 @@ class DoubaoNativeBridge {
 
   async _getWithoutWatermark({ uri, vid }) {
     return this.evaluate(`
-      const svc = window.__hbReq('ok').creativityApiService;
-      const body = { uri: __args[0] || '', vid: __args[1] || '', uri_format_map: __args[0] ? { [__args[0]]: 'mp4' } : {} };
+      const svc = await window.__hbMod.creativity();
+      const uri = __args[0] || '';
+      const vid = __args[1] || '';
+      const body = {};
+      if (uri) { body.uri = [uri]; body.uri_format_map = { [uri]: 'mp4' }; }
+      if (vid) body.vid = [vid];
+      if (!body.uri && !body.vid) return '';
       try {
         if (typeof svc.GetResourceWithoutWatermark === 'function') {
           const r = await svc.GetResourceWithoutWatermark(body);
           const d = (r && r.data) ? r.data : r;
-          const find = (o, depth) => {
-            if (!o || depth > 8) return '';
-            if (typeof o === 'string' && /^https?:\/\//.test(o) && (o.includes('mp4') || o.includes('play') || o.includes('video'))) return o;
-            if (Array.isArray(o)) { for (const x of o) { const u = find(x, depth + 1); if (u) return u; } }
-            else if (typeof o === 'object') {
-              for (const k of Object.keys(o)) {
-                if (['cover', 'thumb', 'avatar', 'icon'].includes(k)) continue;
-                const u = find(o[k], depth + 1); if (u) return u;
+          if (d && d.without_watermark !== false) {
+            for (const group of [d.download_video, d.preview_video]) {
+              if (!group || typeof group !== 'object') continue;
+              const keys = (vid && group[vid]) ? [vid, ...Object.keys(group).filter((k) => k !== vid)] : Object.keys(group);
+              for (const k of keys) {
+                const it = group[k] || {};
+                const cand = typeof it.download_url === 'string' ? it.download_url.trim() : '';
+                if (cand && /^https?:\/\//.test(cand) && !/lr=video_gen_watermark/i.test(cand)) return cand;
               }
             }
-            return '';
-          };
-          const u = find(d, 0);
-          if (u) return u;
+          }
         }
       } catch (e) {}
       return '';
@@ -1712,4 +2356,7 @@ module.exports = {
   TOOL_DEFS,
   FALLBACK_MODELS,
   humanizeError,
+  describeGenerationFailure,
+  isGenericFailText,
+  pickReplyFailureText,
 };

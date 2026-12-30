@@ -2809,7 +2809,7 @@ export function openSubjectModal(rawOpts = {}) {
       applyRow.appendChild(delBtn);
     }
     rightCol.appendChild(applyRow);
-    rightCol.appendChild(makeEl('div', 'hb-tl-note hb-tl-subject-tip', '同一主体保持参考图与服装描述一致；参考音频用于锁定出镜人声线，具体配音可在出片后用配音工具处理'));
+    rightCol.appendChild(makeEl('div', 'hb-tl-note hb-tl-subject-tip', '同一主体保持参考图与服装描述一致；挂上参考音频后，出片会参考这段声音和说话节奏'));
   }
 
   function fieldBlock(labelText, control) {

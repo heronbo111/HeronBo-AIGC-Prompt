@@ -95,6 +95,9 @@ class Store {
     this.media = null;
     this.subjects = [];
     this.canvasWriteQueue = new Map();
+    this._coverPending = new Set();
+    this._coverFailed = new Map();
+    this._coverTimer = null;
   }
 
   async init() {
@@ -120,6 +123,7 @@ class Store {
     if (!this.media || typeof this.media.assets !== 'object') this.media = { assets: {} };
     const subjects = await readJson(this.subjectFile, { subjects: [] });
     this.subjects = Array.isArray(subjects && subjects.subjects) ? subjects.subjects.filter((item) => item && item.id) : [];
+    this._scheduleMissingCovers();
   }
 
   defaultConfig() {
@@ -206,7 +210,9 @@ class Store {
 
   async readCanvas(id) {
     if (!/^[a-z0-9-]{6,40}$/i.test(String(id || ''))) return null;
-    return readJson(this.canvasFile(id), null);
+    const doc = await readJson(this.canvasFile(id), null);
+    if (doc && Array.isArray(doc.nodes)) doc.nodes = this.sanitizeNodes(doc.nodes);
+    return doc;
   }
 
   async createCanvas(title = '未命名画布', meta = {}) {
@@ -439,15 +445,15 @@ class Store {
       const id = String(raw.id || '').slice(0, 60);
       if (!/^[A-Za-z0-9_-]{4,60}$/.test(id) || seen.has(id)) continue;
       seen.add(id);
-      const kind = ['image', 'video', 'upload', 'text', 'subject'].includes(raw.kind) ? raw.kind : 'image';
+      let kind = ['image', 'video', 'audio', 'upload', 'text', 'subject'].includes(raw.kind) ? raw.kind : 'image';
       const params = this.sanitizeParams(raw.params);
-      const ratio = String(raw.ratio || params.ratio || 'auto').trim().slice(0, 12) || 'auto';
+      let ratio = String(raw.ratio || params.ratio || 'auto').trim().slice(0, 12) || 'auto';
       params.ratio = ratio;
-      const w = Math.min(900, Math.max(220, Math.round(Number(raw.w) || 300)));
+      let w = Math.min(900, Math.max(220, Math.round(Number(raw.w) || 300)));
       const ratioMatch = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(ratio);
       const ratioH = ratioMatch ? Math.round(w * Number(ratioMatch[2]) / Number(ratioMatch[1])) : 400;
       const rawH = Number(raw.h);
-      const h = Number.isFinite(rawH) && rawH > 0 ? Math.round(Math.min(1200, Math.max(120, rawH))) : Math.min(1200, Math.max(160, ratioH));
+      let h = Number.isFinite(rawH) && rawH > 0 ? Math.round(Math.min(1200, Math.max(120, rawH))) : Math.min(1200, Math.max(160, ratioH));
       const assetSeen = new Set();
       const assets = [];
       for (const asset of Array.isArray(raw.assets) ? raw.assets : []) {
@@ -456,6 +462,7 @@ class Store {
         if (!full || assetSeen.has(assetId)) continue;
         assetSeen.add(assetId);
         const assetKind = full.kind || (asset && asset.kind);
+        if (kind === 'audio' && assetKind !== 'audio') continue;
         assets.push({
           id: assetId,
           kind: ['video', 'audio'].includes(assetKind) ? assetKind : 'image',
@@ -467,6 +474,16 @@ class Store {
           name: String((asset && asset.name) || full.name || '').slice(0, 120),
         });
         if (assets.length >= 24) break;
+      }
+      if (kind !== 'video' && kind !== 'text' && assets.length > 0 && assets.every((a) => a.kind === 'audio')) {
+        kind = 'audio';
+      }
+      if (kind === 'audio') {
+        w = Math.min(560, Math.max(280, w));
+        h = 216;
+        ratio = 'auto';
+        params.ratio = 'auto';
+        params.model = '';
       }
       const assetIds = new Set(assets.map((a) => a.id));
       const wantedActive = String(raw.activeAssetId || '').slice(0, 80);
@@ -482,17 +499,18 @@ class Store {
         text: String(raw.text || '').slice(0, 8000),
         ratio,
         params,
-        activeAssetId: wantedActive && assetIds.has(wantedActive) ? wantedActive : '',
+        activeAssetId: kind === 'audio' ? (assets[0]?.id || '') : (wantedActive && assetIds.has(wantedActive) ? wantedActive : ''),
         tool: String(raw.tool || '').slice(0, 40),
         projectTag: String(raw.projectTag || '').slice(0, 80),
         builtinItemId: String(raw.builtinItemId || '').slice(0, 80),
         builtinCanvasId: String(raw.builtinCanvasId || '').slice(0, 80),
         sourceNodeId: String(raw.sourceNodeId || '').slice(0, 60),
         sourceAssetId: String(raw.sourceAssetId || '').slice(0, 80),
-        subjectIds: Array.isArray(raw.subjectIds) ? Array.from(new Set(raw.subjectIds.map((sid) => String(sid).slice(0, 40)).filter(Boolean))).slice(0, 6) : [],
-        subjectId: String(raw.subjectId || '').slice(0, 40),
-        status: ['idle', 'queued', 'running', 'error', 'done'].includes(raw.status) ? raw.status : 'idle',
+        subjectIds: kind === 'audio' ? [] : (Array.isArray(raw.subjectIds) ? Array.from(new Set(raw.subjectIds.map((sid) => String(sid).slice(0, 40)).filter(Boolean))).slice(0, 6) : []),
+        subjectId: kind === 'audio' ? '' : String(raw.subjectId || '').slice(0, 40),
+        status: kind === 'audio' ? (assets.length ? 'done' : 'idle') : (['idle', 'queued', 'running', 'error', 'done'].includes(raw.status) ? raw.status : 'idle'),
         statusText: String(raw.statusText || '').slice(0, 400),
+        usageCostText: String(raw.usageCostText || '').slice(0, 120),
         assets,
         createdAt: Number(raw.createdAt) || Date.now(),
         updatedAt: Number(raw.updatedAt) || Date.now(),
@@ -608,6 +626,50 @@ class Store {
 
   async persistMediaIndex() {
     await writeJsonAtomic(this.mediaIndexFile, this.media, { pretty: true });
+    this._scheduleMissingCovers();
+  }
+
+  /* 流式上传直接写素材库不经过 saveMedia，新视频没有封面缩略图；这里异步补齐，不拖慢上传响应。 */
+  _scheduleMissingCovers() {
+    if (this._coverTimer) return;
+    this._coverTimer = setTimeout(() => {
+      this._coverTimer = null;
+      this._runMissingCovers().catch((err) => {
+        try { console.warn('[canvas] 补视频封面任务出错：', err && err.message ? err.message : err); } catch {}
+      });
+    }, 500);
+    if (typeof this._coverTimer.unref === 'function') this._coverTimer.unref();
+  }
+
+  async _runMissingCovers() {
+    const now = Date.now();
+    const list = Object.values(this.media.assets || {}).filter((a) => a
+      && a.kind === 'video'
+      && a.source !== 'preview'
+      && !a.coverId
+      && !this._coverPending.has(a.id)
+      && !(this._coverFailed.get(a.id) > now - 5 * 60 * 1000));
+    if (!list.length) return;
+    for (const asset of list.slice(0, 12)) {
+      if (!this.media.assets || !this.media.assets[asset.id]) continue;
+      this._coverPending.add(asset.id);
+      try {
+        await deriveVideo(this, asset);
+        if (!asset.coverId) this._coverFailed.set(asset.id, Date.now());
+      } catch (err) {
+        this._coverFailed.set(asset.id, Date.now());
+        try { console.warn('[canvas] 视频封面抽取失败（5 分钟后再试）：', asset.name || asset.id, err && err.message ? err.message : err); } catch {}
+      } finally {
+        this._coverPending.delete(asset.id);
+      }
+    }
+    const rest = Object.values(this.media.assets || {}).some((a) => a
+      && a.kind === 'video'
+      && a.source !== 'preview'
+      && !a.coverId
+      && !this._coverPending.has(a.id)
+      && !(this._coverFailed.get(a.id) > Date.now() - 5 * 60 * 1000));
+    if (rest) this._scheduleMissingCovers();
   }
 
   async mediaStats() {
@@ -646,7 +708,7 @@ class Store {
 }
 
 function defaultTitle(kind) {
-  return { image: '图片生成', video: '视频生成', upload: '本地素材', text: '文本' }[kind] || '节点';
+  return { image: '图片生成', video: '视频生成', audio: '音频素材', upload: '本地素材', text: '文本' }[kind] || '节点';
 }
 
 module.exports = { Store, sniffKind, extFor, MIME_EXT };

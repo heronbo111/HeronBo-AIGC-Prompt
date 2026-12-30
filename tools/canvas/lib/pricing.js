@@ -27,7 +27,9 @@ function pickRate(table, model, quality) {
   const row = table && table[model];
   if (!row) return 0;
   if (typeof row === 'number') return row;
-  return Number(row[quality]) || Number(row[Object.keys(row)[0]]) || 0;
+  const qKey = String(quality || '');
+  const hitKey = Object.keys(row).find((k) => k.toLowerCase() === qKey.toLowerCase());
+  return Number(row[hitKey || quality]) || Number(row[Object.keys(row)[0]]) || 0;
 }
 
 /** 返回 { points, unit, rate, detail }；points 为 0 表示没配到价格。 */

@@ -196,6 +196,9 @@ class TaskManager {
       count: Number(input.count) || 1,
       duration: Number(input.duration) || 5,
       refAssetIds: Array.isArray(input.refAssetIds) ? input.refAssetIds.slice(0, 8).map(String) : [],
+      audioRefIds: Array.isArray(input.audioRefIds) ? input.audioRefIds.map(String).filter(Boolean).slice(0, 3) : [],
+      dialogRefAssetIds: Array.isArray(input.dialogRefAssetIds) ? input.dialogRefAssetIds.map(String).filter(Boolean).slice(0, 30) : [],
+      paramsSnapshot: (input.paramsSnapshot && typeof input.paramsSnapshot === 'object') ? { ...input.paramsSnapshot } : { ratio: input.ratio || 'auto', quality: input.quality || '', duration: Number(input.duration) || 0 },
       conversationId: String(input.conversationId || ''),
       conversationTitle: String(input.conversationTitle || ''),
       builtinItemId: String(input.builtinItemId || ''),
@@ -212,8 +215,16 @@ class TaskManager {
       settled: false,
       finalized: false,
     };
-    task.points = pointsFor(task, (this.store.getConfig() || {}).pricing);
-    task.pointsEstimated = true;
+    if (task.kind === 'video' && task.audioRefIds.length) {
+      const uc = dialogUsageCost(task, (this.store.getConfig() || {}).pricing);
+      task.points = uc.points;
+      task.pointsEstimated = true;
+      task.billingMode = 'usage_plan';
+      task.usageCostText = uc.taskCostText;
+    } else {
+      task.points = pointsFor(task, (this.store.getConfig() || {}).pricing);
+      task.pointsEstimated = true;
+    }
     this.tasks.set(id, task);
     this.trim();
     const lane = this.lanes[task.kind];
@@ -408,6 +419,8 @@ class TaskManager {
       sessionSid: task.sessionSid || '',
       points: task.points || 0,
       pointsEstimated: Boolean(task.pointsEstimated),
+      billingMode: task.billingMode || '',
+      usageCostText: task.usageCostText || '',
       tool: task.tool || '',
       model: task.model || '',
       batchId: task.batchId || '',
@@ -462,12 +475,16 @@ class TaskManager {
       duration: task.duration || 0,
       count: task.count || 0,
       points: task.points || 0,
-      pointsEstimated: true,
+      pointsEstimated: Boolean(task.pointsEstimated),
       status,
       error: task.error || '',
       ms: (task.finishedAt || Date.now()) - (task.createdAt || Date.now()),
       charsIn: String(task.prompt || '').length,
-      note: status === 'done' ? '按档位估算' : '失败或取消也可能已产生扣费，按档位估算',
+      note: !task.pointsEstimated && task.usageCostText
+        ? ('豆包实扣记录：' + task.usageCostText + (task.usageCostFullText ? '（' + task.usageCostFullText + '）' : ''))
+        : (task.billingMode === 'usage_plan'
+          ? (status === 'done' ? '走用量套餐，按档位预估（以豆包实际扣费为准）' : '走用量套餐，未出成也可能已产生消耗（以豆包实际扣费为准）')
+          : (status === 'done' ? '按档位估算' : '失败或取消也可能已产生扣费，按档位估算')),
     });
   }
 
@@ -758,9 +775,12 @@ class TaskManager {
       }
       node.status = 'done';
       node.statusText = task.message || (task.kind === 'video' ? '已出片，已收进节点版本' : '已出图，已收进节点版本');
+      if (task.usageCostText && (task.billingMode === 'usage_plan' || !task.pointsEstimated)) node.usageCostText = task.usageCostText;
     } else if (task.status === 'error') {
       node.status = 'error';
       node.statusText = task.error || task.message || '这次没成，换个提示词或稍后再试';
+      if (task.usageCostText && !task.pointsEstimated) node.usageCostText = task.usageCostText;
+      else if (task.billingMode === 'usage_plan') node.usageCostText = '';
     } else if (['queued', 'running', 'downloading'].includes(task.status)) {
       node.status = task.status === 'queued' ? 'queued' : 'running';
       node.statusText = task.message || '排队准备中…';
@@ -891,7 +911,9 @@ class TaskManager {
           path.join(mediaDir, String(asset.file || '')),
         ].filter(Boolean);
         const hit = candidates.find((item) => { try { return fs.existsSync(item); } catch { return false; } });
-        if (hit) files.push(hit);
+        const directPath = typeof this.store.assetPath === 'function' ? this.store.assetPath(asset) : '';
+        if (directPath && fs.existsSync(directPath) && !files.includes(directPath)) files.push(directPath);
+        else if (hit) files.push(hit);
         else this.log(`[task] ${task.id} 参考素材找不到本地文件：${id}`);
       } catch { /* 单个素材跳过 */ }
     }
@@ -903,13 +925,21 @@ class TaskManager {
    * 这些是它真跑到的阶段，不是拿时间猜的。
    */
   readCliStage(task, stage, detail) {
+    if (task._keepVideoMsg) {
+      const pct = { init: 6, writing: 12, tool: 20, result: 28 }[stage];
+      if (pct && pct > (task.progress || 0)) task.progress = pct;
+      task.message = '正在生成视频，出好后会自动放进这张卡…';
+      task.progressText = task.message;
+      return;
+    }
     const pct = { init: 8, writing: 30, tool: 55, result: 88 }[stage];
     if (!pct || pct <= (task.progress || 0)) return;
     task.progress = pct;
-    if (stage === 'init') task.message = '已连上豆包，开始干活…';
-    else if (stage === 'writing') task.message = '豆包在构思画面…';
-    else if (stage === 'tool') task.message = '豆包在调工具出图…';
-    else task.message = '出结果了，正在取回…';
+    const isVideo = task.kind === 'video';
+    if (stage === 'init') task.message = isVideo ? '正在连接豆包准备出片…' : '已连上豆包，开始干活…';
+    else if (stage === 'writing') task.message = isVideo ? '正在提交视频生成任务…' : '豆包在构思画面…';
+    else if (stage === 'tool') task.message = isVideo ? '豆包正在生成视频，请稍等…' : '豆包在调工具出图…';
+    else task.message = isVideo ? '视频出好了，正在收进这张卡片…' : '出结果了，正在取回…';
     task.progressText = task.message;
   }
 
@@ -924,50 +954,153 @@ class TaskManager {
     const workDir = path.join(this.store.dataDir, 'cli_runs', task.id);
 
     try {
-      const refFiles = this.resolveRefFiles(task);
+      const refIdList = (Array.isArray(task.dialogRefAssetIds) && task.dialogRefAssetIds.length)
+        ? task.dialogRefAssetIds.slice()
+        : (Array.isArray(task.refAssetIds) ? task.refAssetIds.slice() : []);
+      if (task.kind === 'video' && Array.isArray(task.audioRefIds)) {
+        for (const aid of task.audioRefIds) {
+          const sid = String(aid || '');
+          if (sid && !refIdList.includes(sid)) refIdList.push(sid);
+        }
+      }
+      const orderedRefs = [];
+      const resolvedById = new Map();
+      for (const rid of refIdList) {
+        const sid = String(rid || '');
+        if (!sid) continue;
+        const found = this.resolveRefFiles({ ...task, refAssetIds: [sid] });
+        resolvedById.set(sid, found);
+        if (!found.length) continue;
+        const asset = (this.store && typeof this.store.getAsset === 'function') ? this.store.getAsset(sid) : null;
+        for (const f of found) {
+          if (orderedRefs.some((x) => x.file === f)) continue;
+          let k = asset && (asset.kind === 'audio' || asset.kind === 'video') ? asset.kind : '';
+          if (!k) {
+            if (/\.(mp4|mov|webm|m4v)$/i.test(f)) k = 'video';
+            else if (/\.(mp3|wav|m4a|ogg|flac|aac)$/i.test(f)) k = 'audio';
+            else k = 'image';
+          }
+          orderedRefs.push({ kind: k, file: f });
+        }
+      }
+      const missingAudio = (task.kind === 'video' && Array.isArray(task.audioRefIds))
+        ? task.audioRefIds.some((aid) => !(resolvedById.get(String(aid || '')) || []).length)
+        : false;
+      if (missingAudio) {
+        const missingErr = new Error('音频素材在本地找不到了，请重新把音频文件拖进画布再试一次');
+        missingErr.dialogRaw = true;
+        throw missingErr;
+      }
+      const hasAudio = task.kind === 'video' && orderedRefs.some((r) => r.kind === 'audio');
+      if (hasAudio) task._keepVideoMsg = true;
       task.message = task.kind === 'video'
-        ? '豆包积分通道正在生成视频（通常 1~5 分钟）…'
+        ? '正在生成视频，出好后会自动放进这张卡…'
         : '豆包积分通道正在生成图片（通常 30 秒~2 分钟）…';
 
-      const prompt = cliBridge.buildPrompt(task, refFiles);
+      const prompt = hasAudio
+        ? cliBridge.buildDialogVideoPrompt(task, orderedRefs)
+        : cliBridge.buildPrompt(task, orderedRefs.filter((r) => r.kind !== 'audio').map((r) => r.file));
       this.diag(`[task] ${task.id} CLI prompt:\n${prompt}`);
 
       const timeoutMs = task.kind === 'video'
         ? Number(config.cliVideoTimeoutMs) || 600000
         : Number(config.cliImageTimeoutMs) || 300000;
+      const submitTimeoutMs = 240000;
 
       const result = await cliBridge.runCli({
         prompt,
         workDir,
-        timeoutMs,
+        timeoutMs: hasAudio ? submitTimeoutMs : timeoutMs,
+        submitOnly: hasAudio,
         onStage: (stage, detail) => this.readCliStage(task, stage, detail),
       });
       if (task.cancelled) return;
 
+      if (hasAudio) {
+        if (result.submittedAsync && result.videoTaskId) {
+          this.log(`[task] ${task.id} 视频任务已受理，开始按任务号查结果（任务号 ${result.videoTaskId}）`);
+          this.diag(`[task] ${task.id} video_task_id=${result.videoTaskId} session=${result.sessionId || ''}`);
+          const hasVisualRef = orderedRefs.some((r) => r.kind === 'image' || r.kind === 'video');
+          try {
+            const asyncUrls = await this.waitDialogVideoResult(task, {
+              conversationId: result.sessionId || '',
+              videoTaskId: result.videoTaskId,
+              timeoutMs: Math.max(timeoutMs, 1800000),
+            });
+            result.urls = asyncUrls;
+            result.ok = true;
+          } catch (waitErr) {
+            const m = String((waitErr && waitErr.message) || '');
+            if (!hasVisualRef && /视频生成失败|未消耗视频生成额度/.test(m) && !/再连一张/.test(m)) {
+              const friendly = new Error('这次只挂了音频、没有连画面参考图，模型那边不收单独音频参考（没扣次数）。把一张人物图或画面图跟这段音频一起连到视频卡上再试，就能正常出片了');
+              friendly.dialogRaw = true;
+              throw friendly;
+            }
+            throw waitErr;
+          }
+        }
+      }
+
       if (!result.ok) {
-        const reasonText = {
-          cli_not_found: '没找到豆包积分通道工具，请确认已安装好',
-          timeout: `豆包积分通道超时（${Math.round(timeoutMs / 1000)} 秒）`,
-          no_url: '豆包积分通道跑完了，但没拿到结果链接',
-          exit_nonzero: `豆包积分通道返回异常（代码 ${result.code}）`,
-          spawn_failed: '豆包积分通道启动失败',
-          child_error: '豆包积分通道运行异常',
-        }[result.reason] || `豆包 CLI 失败（${result.reason || '未知'}）`;
-        throw new Error(reasonText);
+        if (hasAudio) {
+          const cleanMsg = cleanDialogSubmitFailure(result, submitTimeoutMs);
+          const submitErr = new Error(cleanMsg);
+          submitErr.dialogRaw = true;
+          throw submitErr;
+        }
+        const replyText = String(result.text || result.stderr || '').trim();
+        const cleanedReply = replyText
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter((s) => s && !/^RESULT_URL:/i.test(s) && !/^\[\w+\]\(https?:/i.test(s))
+          .join(' ')
+          .slice(0, 480);
+        let reasonText = '';
+        if (result.reason === 'timeout') {
+          reasonText = `生成超时了（等了 ${Math.round(timeoutMs / 60000)} 分钟还没出片，可能排队太久或审核卡住），可以点重试再试一次`;
+        } else if (result.reason === 'cli_not_found') {
+          reasonText = '没找到本机的豆包助手程序，请到工作台「设置」里检查豆包助手是否装好';
+        } else if (cleanedReply) {
+          reasonText = cleanedReply;
+        } else {
+          reasonText = `这次生成没成功（${result.reason || '未知原因'}），可能是版权或内容审核拦截、也可能是额度不足，建议换一句提示词或换个模型再试一次`;
+        }
+        const failErr = new Error(reasonText);
+        failErr.dialogRaw = true;
+        throw failErr;
       }
 
       task.status = 'downloading';
-      task.message = `已生成 ${result.urls.length} 个结果，正在下载…`;
+      task.message = task.kind === 'video' ? '视频做好了，正在下载收进卡片…' : `已生成 ${result.urls.length} 个结果，正在下载…`;
 
       const assets = [];
-      for (const url of result.urls) {
+      const isVideoKind = task.kind === 'video';
+      const looksVideo = (buf, mime) => {
+        if (!buf || !buf.length) return false;
+        if (String(mime || '').toLowerCase().startsWith('video/')) return true;
+        if (buf.length > 12 && buf.toString('ascii', 4, 8) === 'ftyp') return true;
+        return Boolean(buf.length > 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3);
+      };
+      const sortedUrls = hasAudio ? (result.urls || []).slice() : (result.urls || []).slice();
+      if (isVideoKind) {
+        sortedUrls.sort((a, b) => {
+          const score = (u) => (/\.mp4(\?|$)/i.test(u) ? 0 : (/video/i.test(u) ? 1 : 2));
+          return score(a) - score(b);
+        });
+      }
+      for (const url of sortedUrls) {
         if (task.cancelled) return;
+        if (isVideoKind && assets.length >= Math.max(1, Number(task.count) || 1)) break;
         try {
           const downloaded = await cliBridge.downloadUrl(url);
+          if (isVideoKind && !looksVideo(downloaded.buffer, downloaded.mime)) {
+            this.log(`[task] ${task.id} 跳过非视频链接：${url}`);
+            continue;
+          }
           const size = probeSize(downloaded.buffer);
           const asset = await this.saveMediaSafe(downloaded.buffer, {
-            mime: downloaded.mime || '',
-            kind: task.kind === 'video' ? 'video' : 'image',
+            mime: isVideoKind ? (String(downloaded.mime || '').startsWith('video/') ? downloaded.mime : 'video/mp4') : (downloaded.mime || ''),
+            kind: isVideoKind ? 'video' : 'image',
             url,
             w: size.w,
             h: size.h,
@@ -979,15 +1112,28 @@ class TaskManager {
         }
       }
 
-      if (!assets.length && Array.isArray(result.files) && result.files.length) {
+      const localCandidates = Array.isArray(result.files) ? result.files.map((f) => f.path) : [];
+      if (isVideoKind && !assets.length) {
+        try {
+          const names = await fsp.readdir(workDir);
+          for (const name of names) {
+            if (/\.(mp4|mov|webm)$/i.test(name)) {
+              const full = path.join(workDir, name);
+              if (!localCandidates.includes(full)) localCandidates.push(full);
+            }
+          }
+        } catch {}
+      }
+      if (!assets.length && localCandidates.length) {
         task.message = '成品已下载到本地，正在收下…';
-        for (const file of result.files) {
+        for (const file of localCandidates) {
           try {
-            const buffer = await fsp.readFile(file.path);
+            const buffer = await fsp.readFile(file);
+            if (isVideoKind && !looksVideo(buffer, '')) continue;
             const size = probeSize(buffer);
             const asset = await this.saveMediaSafe(buffer, {
-              mime: '',
-              kind: task.kind === 'video' ? 'video' : 'image',
+              mime: isVideoKind ? 'video/mp4' : '',
+              kind: isVideoKind ? 'video' : 'image',
               url: '',
               w: size.w,
               h: size.h,
@@ -995,17 +1141,23 @@ class TaskManager {
             });
             assets.push({ id: asset.id, kind: asset.kind, w: asset.w, h: asset.h, duration: asset.duration });
           } catch (error) {
-            this.log(`[task] ${task.id} 本地成品入库失败（${file.path}）：${error.message}`);
+            this.log(`[task] ${task.id} 本地成品入库失败（${file}）：${error.message}`);
           }
         }
       }
 
-      if (!assets.length) throw new Error('豆包跑完了，但没拿到能用的成品（链接下不下来、本地也没有新文件）');
+      if (!assets.length) {
+        const emptyErr = new Error(task.kind === 'video'
+          ? '视频生成结束了，但没拿到能用的视频文件（可能被审核撤回或返回的不是视频链接），可以换个提示词重试'
+          : '豆包跑完了，但没拿到能用的成品（链接下不下来、本地也没有新文件）');
+        emptyErr.dialogRaw = true;
+        throw emptyErr;
+      }
 
       task.assets = assets;
       task.status = 'done';
       task.progress = 100;
-      task.message = `完成，CLI 生成 ${assets.length} 个${kindText}`;
+      task.message = `完成，生成 ${assets.length} 个${kindText}`;
       task.finishedAt = Date.now();
       task.finalized = true;
       this.settle(task, 'done');
@@ -1016,6 +1168,54 @@ class TaskManager {
       this.fail(task, error);
       await this.persistCanvas(task).catch((writeError) => this.log(`[task] ${task.id} 本地节点回写失败：${writeError.message}`));
     }
+  }
+
+  /**
+   * 视频任务已被后台受理后，按任务号轮询那条专属结果消息，拿到视频下载地址或官方失败原因。
+   */
+  async waitDialogVideoResult(task, { conversationId, videoTaskId, timeoutMs = 600000 } = {}) {
+    const startAt = Date.now();
+    while (Date.now() - startAt < timeoutMs) {
+      if (task.cancelled) {
+        const cancelErr = new Error('已取消这次生成');
+        cancelErr.code = 'CANCELLED';
+        throw cancelErr;
+      }
+      const st = await this.getNative().evaluate(cliBridge.DIALOG_VIDEO_CHECK_JS, [String(conversationId || ''), String(videoTaskId || '')], 20000)
+        .catch(() => ({ state: 'running', note: 'eval_error' }));
+      if (st && st.cost) applyDialogActualCost(task, st.cost);
+      if (st && st.state === 'failed') {
+        const failErr = new Error(String(st.reason || '视频生成失败，请稍后重试'));
+        failErr.dialogRaw = true;
+        throw failErr;
+      }
+      if (st && st.state === 'success' && Array.isArray(st.urls) && st.urls.length) {
+        this.log(`[task] ${task.id} 异步出片完成，拿到 ${st.urls.length} 个候选地址`);
+        return st.urls;
+      }
+      const elapsed = Date.now() - startAt;
+      const pct = Math.min(92, Math.max(Number(task.progress) || 10, Math.round(12 + (elapsed / timeoutMs) * 80)));
+      task.progress = pct;
+      task.message = (task.usageCostText && !task.pointsEstimated)
+        ? '视频生成中 · ' + task.usageCostText
+        : '正在生成视频，出好后会自动放进这张卡…';
+      task.progressText = task.message;
+      await new Promise((r) => setTimeout(r, 5000));
+    }
+    const lastCheck = await this.getNative().evaluate(cliBridge.DIALOG_VIDEO_CHECK_JS, [String(conversationId || ''), String(videoTaskId || '')], 20000).catch(() => null);
+    if (lastCheck && lastCheck.cost) applyDialogActualCost(task, lastCheck.cost);
+    if (lastCheck && lastCheck.state === 'failed') {
+      const failErr = new Error(String(lastCheck.reason || '视频生成失败，请稍后重试'));
+      failErr.dialogRaw = true;
+      throw failErr;
+    }
+    if (lastCheck && lastCheck.state === 'success' && Array.isArray(lastCheck.urls) && lastCheck.urls.length) {
+      this.log(`[task] ${task.id} 最后确认时拿到 ${lastCheck.urls.length} 个候选地址`);
+      return lastCheck.urls;
+    }
+    const timeoutErr = new Error(`视频等了 ${Math.round(timeoutMs / 60000)} 分钟还没出好，豆包那边可能还在排队。可以稍后在豆包对话记录里看看这条任务出没出好，出了可以直接拖进画布`);
+    timeoutErr.dialogRaw = true;
+    throw timeoutErr;
   }
 
   fail(task, error) {
@@ -1095,6 +1295,59 @@ function mergedPricing(custom = {}) {
   };
 }
 
+/** 视频参考带音频时走用量套餐：按底层实际采用的模型、清晰度与时长算预估花费。 */
+function dialogUsageCost(input = {}, custom) {
+  const spec = cliBridge.resolveDialogVideoSpec({
+    model: input.model,
+    quality: input.quality,
+    duration: input.duration,
+    ratio: input.ratio,
+    title: input.videoName,
+  });
+  const qUsed = spec.resolution ? spec.resolution.toUpperCase() : '720P';
+  const est = estimatePoints({
+    kind: 'video',
+    model: spec.modelVersion,
+    quality: qUsed,
+    duration: spec.duration,
+  }, mergedPricing(custom));
+  const points = Math.round((Number(est.points) || 0) * 10) / 10;
+  const rate = Number(est.rate) || 0;
+  if (points > 0 && rate > 0) {
+    return {
+      points,
+      rate,
+      duration: spec.duration,
+      quality: qUsed,
+      costText: `走用量套餐扣点：预计约 ${points} 点（${rate} 点/秒 × ${spec.duration} 秒，按 ${qUsed} 估算），不扣免费视频次数`,
+      taskCostText: `预估消耗约 ${points} 点（走用量套餐）`,
+    };
+  }
+  return {
+    points: 0,
+    rate: 0,
+    duration: spec.duration,
+    quality: qUsed,
+    costText: '走用量套餐扣点，不扣免费视频次数（这个模型档位暂未配预估单价，以豆包实际扣费为准）',
+    taskCostText: '走用量套餐扣点',
+  };
+}
+
+/** 用豆包消息里记下的真实扣点覆盖预估文本，豆包记多少就显示多少。 */
+function applyDialogActualCost(task, c) {
+  if (!task || !c || typeof c.points !== 'number' || !Number.isFinite(c.points)) return false;
+  const pool = String(c.poolLabel || '').trim();
+  task.actualPoints = c.points;
+  task.points = c.points;
+  task.pointsEstimated = false;
+  task.usageCostFullText = String(c.fullText || '').trim();
+  task.usageCostText = c.free
+    ? '本轮消耗免费'
+    : (pool ? `实扣 ${c.points} 点（${pool}）` : `实扣 ${c.points} 点`);
+  if (/套餐/.test(pool)) task.billingMode = 'usage_plan';
+  return true;
+}
+
 /** 生成前先按档位估算；估不出来就记 0，不让定价问题挡住生成。 */
 function pointsFor(task, custom) {
   if (task.providerId) return 0;
@@ -1112,8 +1365,38 @@ function pointsFor(task, custom) {
   }
 }
 
+function cleanDialogSubmitFailure(result, submitMs) {
+  const raw = String((result && result.text) || '').trim();
+  if (result && result.reason === 'timeout') {
+    return `提交视频任务超时了（等了 ${Math.round(submitMs / 60000)} 分钟还没提交上），豆包助手可能正忙，可以点重试再试一次`;
+  }
+  if (result && result.reason === 'cli_not_found') {
+    return '没找到本机的豆包助手程序，请到工作台「设置」里检查豆包助手是否装好';
+  }
+  if (raw) {
+    const errLine = raw.split(/\r?\n/).map((s) => s.trim()).find((s) => /^SUBMIT_ERROR\s*[:：]/i.test(s));
+    if (errLine) {
+      const t = errLine.replace(/^SUBMIT_ERROR\s*[:：]\s*/i, '').trim();
+      if (t) return t.slice(0, 360);
+    }
+    const noiseRe = /^(查找合适的工具|已查看相关技能|已查阅相关资料|已上传文件|已生成视频|已调用工具|已读取文件|正在|思考中|参数已由你在画布确认|本次使用\s*\S+\s*生成，预计等待|工具本次返回的是|工具返回的是|RESULT_URL|TASK_SUBMITTED)/i;
+    const skipRe = /异步任务提交成功回执|不能编造|尚未返回视频链接|不要.*重复调用|完成后会自动|本次生成将消耗付费额度/;
+    const keep = [];
+    for (const line of raw.split(/\r?\n/)) {
+      const s = line.trim().replace(/^[-*•]\s*/, '');
+      if (!s || noiseRe.test(s) || skipRe.test(s)) continue;
+      if (s.length < 6 && !/失败|错误|不支持|额度|版权|审核|会员|无效/.test(s)) continue;
+      keep.push(s);
+    }
+    const joined = keep.join(' ').replace(/\s+/g, ' ').trim();
+    if (joined.length >= 8) return joined.slice(0, 360);
+  }
+  return '这次视频任务没能提交上去（可能是当前模型不支持这种参考素材组合、额度不够，或提示词触发了审核），可以换一句提示词或调整参考素材后再试一次';
+}
+
 function friendlyError(error) {
   const message = String((error && error.message) || error || '未知错误');
+  if (error && error.dialogRaw) return message;
   if (/^外部渠道「/.test(message)) return message;
   if (/没等到生成结果|桥超时|timeout/i.test(message)) {
     return '豆包没有回结果（可能卡在确认弹窗、会话跳转或排队）。已记录桥接日志：设置 → 打开数据目录 → logs/bridge.log。原始信息：' + message;
@@ -1136,4 +1419,4 @@ function friendlyError(error) {
   return message;
 }
 
-module.exports = { TaskManager, engineOf, friendlyError };
+module.exports = { TaskManager, engineOf, friendlyError, dialogUsageCost };

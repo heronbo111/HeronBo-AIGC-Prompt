@@ -219,11 +219,6 @@ html[data-theme="light"] {
   font-size: 14.5px;
   letter-spacing: 0.2px;
 }
-.hb-save-badge {
-  border-radius: 7px;
-  padding: 2px 7px;
-  font-weight: 500;
-}
 .hb-topbar-center {
   background: rgba(110, 168, 255, 0.06);
   border: 1px solid var(--border-1);

@@ -66,14 +66,6 @@ function ensureDraftShape() {
   if (!d.params || typeof d.params !== 'object') d.params = {};
   d.kind = d.kind === 'video' ? 'video' : 'image';
 
-  if (d.refAssetIds.length) {
-    const lookup = makeAssetLookup();
-    const kept = d.refAssetIds.filter((id) => {
-      const a = lookup.get(String(id));
-      return !a || a.kind !== 'audio';
-    });
-    if (kept.length !== d.refAssetIds.length) d.refAssetIds = kept.map(String);
-  }
   d.params = normalizeNodeParams(d.params, d.kind);
   if (!d.params.kind) d.params.kind = d.kind;
   const model = modelById(d.params.model) || defaultModelFor(d.kind);
@@ -193,17 +185,10 @@ function getEffectiveRefs(lookup) {
   const draft = S.composerDraft;
   const eff = actions.collectEffectiveRefs(target, draft);
   const map = lookup || makeAssetLookup();
-  // 先用图片模型的 30 个上限拿到完整合并顺序，剔除音频后再按当前模型上限截断，避免音频占掉名额。
-  const imageModel = (Array.isArray(S.models) && S.models.find((m) => m && m.kind === 'image' && !m.external)) || modelById('seedream_5.5') || defaultModelFor('image');
-  const wideDraft = { ...draft, params: { ...(draft.params || {}), model: imageModel?.id || 'seedream_5.5', kind: 'image' } };
-  const wide = actions.collectEffectiveRefs(target, wideDraft);
-  const sourceIds = Array.isArray(wide.assetIds) && wide.assetIds.length >= eff.assetIds.length ? wide.assetIds : eff.assetIds;
   const usable = [];
-  for (const raw of sourceIds) {
+  for (const raw of eff.assetIds || []) {
     const id = String(raw || '');
     if (!id || usable.includes(id)) continue;
-    const asset = map.get(id) || null;
-    if (asset && asset.kind === 'audio') continue;
     usable.push(id);
   }
   const maxRefs = Math.max(1, Number(eff.maxRefs) || 30);
@@ -217,12 +202,12 @@ function getEffectiveRefs(lookup) {
   return {
     ...eff,
     assetIds: shown,
-    allCount: usable.length,
+    allCount: Number(eff.allCount) || usable.length,
     maxRefs,
-    upstreamInfo: Array.isArray(wide.upstreamInfo) && wide.upstreamInfo.length ? wide.upstreamInfo : eff.upstreamInfo,
     entries,
   };
 }
+
 
 function buildRefEntries(eff) {
   const d = S.composerDraft;
@@ -300,8 +285,8 @@ function renderRefHtml(entry) {
   else if (entry.sourceType === 'upstream') tips.push('来自连线，断开连线后会自动移除');
   const title = tips.join(' · ');
 
-  let mediaHtml = `<span class="hb-ref-ph">${icon(asset?.kind === 'video' ? 'video' : 'image', 18)}</span>`;
-  if (asset) {
+  let mediaHtml = `<span class="hb-ref-ph">${icon(asset?.kind === 'video' ? 'video' : (asset?.kind === 'audio' ? 'audio' : 'image'), 18)}</span>`;
+  if (asset && asset.kind !== 'audio') {
     const isVideo = asset.kind === 'video';
     if (isVideo && !(asset.coverId || asset.previewId || asset.thumbUrl)) {
       const src = mediaUrl(asset);
@@ -330,8 +315,11 @@ function renderRefHtml(entry) {
 
 function renderRefs() {
   if (!dom.refs) return;
-  const eff = getEffectiveRefs();
+  ensureDraftShape();
+  const lookup = makeAssetLookup();
+  const eff = getEffectiveRefs(lookup);
   const entries = buildRefEntries(eff);
+
   dom.refs.innerHTML = entries.map(renderRefHtml).join('');
   const has = entries.length > 0;
   dom.refs.classList.toggle('hidden', !has);
@@ -874,8 +862,8 @@ function buildMentionCandidates(query) {
       insert: `@图${entry.index + 1}`,
       title: label,
       hint: `${entry.sourceLabel}${name ? ' · ' + name : ''}`,
-      iconName: entry.asset?.kind === 'video' ? 'video' : 'image',
-      thumb: entry.asset ? coverUrl(entry.asset) : '',
+      iconName: entry.asset?.kind === 'video' ? 'video' : (entry.asset?.kind === 'audio' ? 'audio' : 'image'),
+      thumb: entry.asset && entry.asset.kind !== 'audio' ? coverUrl(entry.asset) : '',
     });
   }
 
@@ -1083,6 +1071,8 @@ function costTextFor(kind) {
   const st = S.nativeStatus || {};
   if (st.mock) return '演示模式 · 不扣费';
   if (kind === 'video') {
+    const eff = getEffectiveRefs();
+    if ((eff.entries || []).some((e) => e.asset && e.asset.kind === 'audio')) return '走用量套餐扣点';
     const fc = st.freeCount;
     if (fc !== null && fc !== undefined && Number(fc) > 0) return `剩 ${Math.round(Number(fc))} 次免费视频`;
   }
@@ -1299,8 +1289,12 @@ function addRefAsset(assetId) {
   const lookup = makeAssetLookup();
   const asset = lookup.get(id);
   if (asset && asset.kind === 'audio') {
-    toast('参考栏只收图片和视频，音频用不上', 'bad');
-    return false;
+    const tNode = activeTargetNode();
+    const targetIsVideo = tNode ? tNode.kind === 'video' : (draftKind() === 'video' || modelById(S.composerDraft.params?.model)?.kind === 'video');
+    if (!targetIsVideo) {
+      toast('只有视频生成能加音频进参考，先点一张视频卡再添加', 'info', 3000);
+      return false;
+    }
   }
   if (!S.composerDraft.refAssetIds.some((x) => String(x) === id)) {
     S.composerDraft.refAssetIds.push(id);

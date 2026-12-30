@@ -266,30 +266,33 @@ async function runMediaOp({ store, op, asset, params = {} }) {
 function addNodeBeside(doc, source, patch) {
   if (!Array.isArray(doc.nodes)) doc.nodes = [];
   if (!Array.isArray(doc.edges)) doc.edges = [];
-  const width = 300;
+  const isAudio = Boolean(patch.asset && patch.asset.kind === 'audio');
+  const width = isAudio ? 340 : 300;
   const x = Math.round((Number(source.x) || 0) + (Number(source.w) || width) + 70);
   let y = Math.round(Number(source.y) || 0);
-  const taken = (ty) => doc.nodes.some((item) => item.id !== source.id && Math.abs((Number(item.x) || 0) - x) < 340 && Math.abs((Number(item.y) || 0) - ty) < 260);
+  const taken = (ty) => doc.nodes.some((item) => item.id !== source.id && Math.abs((Number(item.x) || 0) - x) < 360 && Math.abs((Number(item.y) || 0) - ty) < 260);
   for (let i = 0; i < 40 && taken(y); i += 1) y += 280;
   const now = Date.now();
   const node = {
     id: 'n' + crypto.randomBytes(5).toString('hex'),
-    kind: 'upload',
-    title: String(patch.title || '处理结果').slice(0, 60),
+    kind: isAudio ? 'audio' : 'upload',
+    title: String(patch.title || (isAudio ? '音频素材' : '处理结果')).slice(0, 60),
     x,
     y,
     w: width,
+    ...(isAudio ? { h: 216 } : {}),
     prompt: '',
     text: '',
-    ratio: '1:1',
-    status: 'idle',
+    ratio: isAudio ? 'auto' : '1:1',
+    status: isAudio ? 'done' : 'idle',
     statusText: '',
     assets: [patch.asset],
     createdAt: now,
     updatedAt: now,
   };
   doc.nodes.push(node);
-  doc.edges.push({ id: 'e' + crypto.randomBytes(5).toString('hex'), from: source.id, to: node.id });
+  // 音频卡是音色来源，结果落画布时不自动往音频卡里塞入向连线，用户要当参考自己连给视频即可
+  if (!isAudio) doc.edges.push({ id: 'e' + crypto.randomBytes(5).toString('hex'), from: source.id, to: node.id });
   return node;
 }
 

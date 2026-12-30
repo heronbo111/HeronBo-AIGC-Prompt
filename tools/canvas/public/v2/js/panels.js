@@ -3,8 +3,9 @@ import {
   S, M, bus, EV, $, api, icon, mediaUrl, fmtDuration, fmtBytes, plainText, toast, openModal, modelById, nodeAssets, getActiveAsset,
 } from './core.js';
 import * as actions from './actions.js';
+import { displayFailReason, failAdviceLines, copyFailReasonForNode } from './nodes.js';
 
-const KIND_LABEL = { image: '图片', video: '视频', text: '文本', upload: '上传', subject: '角色' };
+const KIND_LABEL = { image: '图片', video: '视频', audio: '音频', text: '文本', upload: '上传', subject: '角色' };
 const STATUS_LABEL = { idle: '待生成', queued: '排队中', running: '生成中', done: '已完成', error: '没成功' };
 const TOOL_LABEL = {
   edit_image: '改图',
@@ -550,13 +551,20 @@ function renderEdgeInspector(body, edge) {
   const to = nodes.find((n) => n.id === edge.to);
   const sec = section('参考关系');
   kv(sec, '方向', `${from?.title || '上游卡片'} → ${to?.title || '下游卡片'}`);
-  sec.appendChild(el('div', 'hb-insp-guide', '这条线会把上游的图片或提示词带给下游当参考。'));
+  kv(sec, '参考用途', to?.kind === 'video' ? '给视频当画面参考' : '给图片当画面参考');
+  sec.appendChild(el('div', 'hb-insp-guide', '箭头指向哪张卡，哪张卡就收参考。按 Delete / 退格键、点连线中点的蓝色叉，或点下面按钮都能断开。'));
   const row = el('div', 'hb-btn-row');
+  const rev = el('button', 'hb-soft-btn', '反转方向');
+  rev.type = 'button';
+  rev.addEventListener('click', () => {
+    if (typeof actions.reverseEdge === 'function') actions.reverseEdge(edge.id);
+  });
   const cut = el('button', 'hb-danger-btn', '断开这条连线');
   cut.type = 'button';
   cut.addEventListener('click', () => {
     if (typeof actions.removeEdge === 'function') actions.removeEdge(edge.id);
   });
+  row.appendChild(rev);
   row.appendChild(cut);
   sec.appendChild(row);
   body.appendChild(sec);
@@ -597,6 +605,7 @@ function renderInspector(opts = {}) {
 
   const activeAsset = getActiveAsset(node);
   const assets = nodeAssets(node);
+  const isAudioNode = node.kind === 'audio' || Boolean(activeAsset && activeAsset.kind === 'audio' && !assets.some((a) => a.kind === 'image' || a.kind === 'video'));
 
   /* 标题与预览 */
   const headSec = el('div', 'hb-insp-sec');
@@ -623,10 +632,18 @@ function renderInspector(opts = {}) {
       titleInput.blur();
     }
   });
-  const kindChip = el('span', 'hb-chip muted hb-insp-kind', KIND_LABEL[node.kind] || '卡片');
+  const kindChip = el('span', 'hb-chip muted hb-insp-kind', isAudioNode ? '音频' : (KIND_LABEL[node.kind] || '卡片'));
   headRow.append(titleInput, kindChip);
   headSec.appendChild(headRow);
-  if (activeAsset && activeAsset.kind !== 'audio') {
+  if (activeAsset && activeAsset.kind === 'audio') {
+    const preview = el('div', 'hb-insp-preview hb-insp-audio-preview');
+    const audio = document.createElement('audio');
+    audio.controls = true;
+    audio.preload = 'metadata';
+    audio.src = mediaUrl(activeAsset);
+    preview.appendChild(audio);
+    headSec.appendChild(preview);
+  } else if (activeAsset && activeAsset.kind !== 'audio') {
     const preview = el('div', 'hb-insp-preview');
     if (activeAsset.kind === 'video') {
       const video = document.createElement('video');
@@ -648,6 +665,41 @@ function renderInspector(opts = {}) {
     headSec.appendChild(preview);
   }
   body.appendChild(headSec);
+
+  if (isAudioNode) {
+    const audioAsset = activeAsset && activeAsset.kind === 'audio' ? activeAsset : assets.find((a) => a.kind === 'audio');
+    const paramSec = section('文件信息');
+    kv(paramSec, '类型', '音频');
+    if (audioAsset) {
+      kv(paramSec, '文件名', plainText(audioAsset.name || node.title || '音频'));
+      if (Number(audioAsset.bytes) > 0) kv(paramSec, '大小', fmtBytes(audioAsset.bytes));
+    }
+    body.appendChild(paramSec);
+
+    const actionSec = section('操作');
+    const actionRow = el('div', 'hb-btn-row');
+    if (audioAsset) {
+      const dl = el('button', 'hb-soft-btn', '下载音频');
+      dl.type = 'button';
+      dl.addEventListener('click', () => {
+        const a = document.createElement('a');
+        a.href = mediaUrl(audioAsset);
+        a.download = audioAsset.name || '音频';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      });
+      actionRow.appendChild(dl);
+    }
+    const del = el('button', 'hb-danger-btn', '删除这张音频卡');
+    del.type = 'button';
+    del.addEventListener('click', () => { actions.removeNodes([node.id]); });
+    actionRow.appendChild(del);
+    actionSec.appendChild(actionRow);
+    body.appendChild(actionSec);
+    body.scrollTop = scrollTop;
+    return;
+  }
 
   /* 提示词 */
   const promptSec = section('提示词');
@@ -710,8 +762,23 @@ function renderInspector(opts = {}) {
   }
   if (params.transparent) kv(paramSec, '透明底', '是');
   const stLabel = STATUS_LABEL[node.status] || '待生成';
-  const stText = node.statusText ? ` · ${plainText(node.statusText)}` : '';
+  const stText = (node.status !== 'error' && node.statusText) ? ` · ${plainText(node.statusText)}` : '';
   kv(paramSec, '状态', `${stLabel}${stText}`);
+  if (node.status === 'error') {
+    const errBox = el('div', 'hb-detail-errbox');
+    const head = el('div', 'hb-detail-errbox-head');
+    head.appendChild(el('span', 'hb-detail-errbox-label', '失败原因'));
+    const copyBtn = el('button', 'hb-detail-errbox-copy', '复制原因');
+    copyBtn.type = 'button';
+    copyBtn.addEventListener('click', (e) => { e.stopPropagation(); copyFailReasonForNode(node); });
+    head.appendChild(copyBtn);
+    errBox.appendChild(head);
+    const dispReason = displayFailReason(node.statusText);
+    errBox.appendChild(el('div', 'hb-detail-errbox-text', dispReason));
+    const firstTip = failAdviceLines(dispReason)[0] || '';
+    if (firstTip) errBox.appendChild(el('div', 'hb-detail-errbox-tips', firstTip));
+    paramSec.appendChild(errBox);
+  }
   if (activeAsset) {
     if (Number(activeAsset.w) > 0 && Number(activeAsset.h) > 0) {
       kv(paramSec, '分辨率', `${activeAsset.w}×${activeAsset.h}`);
@@ -911,11 +978,12 @@ function renderTasks() {
     } else if (isActive) {
       metaText = plainText(t.progressText || t.message || '正在生成') + (elapsed ? ` · 已用 ${elapsed}` : '');
     } else if (rawStatus === 'error') {
-      metaText = plainText(t.error || t.message || '这次没生成出来，换个提示词再试试');
+      const errCost = t.usageCostText && t.pointsEstimated === false ? ' · ' + plainText(t.usageCostText) : '';
+      metaText = plainText(t.error || t.message || '这次没生成出来，换个提示词再试试') + errCost;
     } else if (isCancelled) {
       metaText = '已取消接收，旧版本都还在';
     } else {
-      metaText = '已完成' + (elapsed ? ` · 耗时 ${elapsed}` : '') + (t.nodeId ? ' · 点一下查看卡片' : '');
+      metaText = '已完成' + (elapsed ? ` · 耗时 ${elapsed}` : '') + (t.usageCostText ? ' · ' + plainText(t.usageCostText) : '') + (t.nodeId ? ' · 点一下查看卡片' : '');
     }
     item.appendChild(el('div', 'hb-task-meta', metaText));
 

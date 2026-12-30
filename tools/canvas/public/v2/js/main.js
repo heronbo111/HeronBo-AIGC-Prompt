@@ -1,7 +1,8 @@
 /* HeronBo 画布 v2 总装入口：挂载模块、绑定全局控件与快捷键、启动数据加载 */
 import { UiPrefs } from './ui-prefs.js';
 import {
-  S, M, bus, EV, $, $$, icon, loadScriptlessIcons, toast, openModal, showMenu, hideMenus, plainText,
+  S, M, bus, EV, $, $$, icon, esc, loadScriptlessIcons, toast, openModal, showMenu, hideMenus, plainText,
+  api, mediaUrl,
 } from './core.js';
 import * as actions from './actions.js';
 
@@ -17,6 +18,25 @@ function applyTheme(theme, manual = false) {
   try { M.miaodaDna?.refresh?.(); } catch {}
 }
 
+let _lastWbProjectKey = '';
+let _followTimer = null;
+let _followBusy = false;
+let _cspOpen = false;
+let _cspFilter = 'all';
+let _cspQuery = '';
+
+function wbVersionText(v) {
+  const s = String(v || '').trim();
+  return (!s || s === '默认版' || s === 'default') ? '' : s;
+}
+
+function wbContextKeyOf(ctx) {
+  const project = String(ctx?.project || '').trim();
+  const dir = String(ctx?.dir || '').trim();
+  if (!project && !dir) return '';
+  return (dir || project) + '|' + (wbVersionText(ctx?.version) || '');
+}
+
 function applyWorkbenchContext(data = {}) {
   const dirStr = String(data.dir || '');
   const dirName = dirStr ? (dirStr.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '') : '';
@@ -25,50 +45,529 @@ function applyWorkbenchContext(data = {}) {
     dir: dirStr,
     version: String(data.version || '默认版'),
     wbOrigin: String(data.wbOrigin || S.workbenchContext?.wbOrigin || ''),
+    receivedAt: Date.now(),
   };
-  const leftBox = $('#brandGroup') || $('#topbar .hb-topbar-left') || $('#topbar');
+  renderWbChip();
+  bus.emit('WB_CONTEXT_CHANGED', S.workbenchContext);
+  scheduleFollowProject();
+}
+
+function renderWbChip() {
   let chip = $('#wbContextChip');
   const inWbFrame = (() => { try { return window.parent !== window; } catch { return true; } })();
-  const showWbChip = Boolean(S.workbenchContext.project || S.workbenchContext.wbOrigin || inWbFrame);
-  if (showWbChip) {
-    if (!chip) {
-      chip = document.createElement('div');
-      chip.id = 'wbContextChip';
-      chip.className = 'hb-wb-chip';
-      chip.innerHTML = icon('folder', 13) + '<span class="hb-wb-chip-txt"></span>';
-    }
-    if (chip.parentNode !== document.body) document.body.appendChild(chip);
-    chip.querySelector('.hb-wb-chip-txt').textContent = S.workbenchContext.project
-      ? ('项目：' + S.workbenchContext.project + (S.workbenchContext.version && S.workbenchContext.version !== '默认版' ? ' · ' + S.workbenchContext.version : ''))
-      : '工作台 · 未选项目';
-    let importBtn = $('#btnImportToWb');
-    if (!importBtn) {
-      importBtn = document.createElement('button');
-      importBtn.type = 'button';
-      importBtn.id = 'btnImportToWb';
-      importBtn.textContent = '收进项目';
-      importBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
-        actions.importToWorkbench();
-      });
-      chip.appendChild(importBtn);
-    }
-    chip.title = S.workbenchContext.project
-      ? ('正在跟随工作台项目「' + S.workbenchContext.project + '」。在画布上选中图片或视频后点「收进项目」，就会直接放进这个项目。')
-      : '画布还没收到工作台当前项目名。先去工作台左边选好项目，再回到画布选中图片或视频点「收进项目」。';
-  } else if (chip) {
-    chip.remove();
+  const boundName = String(S.doc?.projectName || '').trim();
+  const hasBound = Boolean(String(S.doc?.projectId || '').trim() || boundName);
+  const wbProj = String(S.workbenchContext?.project || '').trim();
+  const show = Boolean(inWbFrame || wbProj || S.workbenchContext?.wbOrigin || hasBound);
+  if (!show) { if (chip) chip.remove(); return; }
+
+  if (!chip) {
+    chip = document.createElement('div');
+    chip.id = 'wbContextChip';
+    chip.className = 'hb-wb-chip';
+    chip.innerHTML = icon('folder', 14);
+    const mainBtn = document.createElement('button');
+    mainBtn.type = 'button';
+    mainBtn.className = 'hb-wb-chip-main';
+    mainBtn.title = '查看画布列表或修改项目关联';
+    const txt = document.createElement('span');
+    txt.className = 'hb-wb-chip-txt';
+    mainBtn.appendChild(txt);
+    mainBtn.addEventListener('click', (e) => { e.stopPropagation(); openCanvasSwitchPanel(true); });
+    chip.appendChild(mainBtn);
+
+    const quickBtn = document.createElement('button');
+    quickBtn.type = 'button';
+    quickBtn.id = 'btnQuickBindWb';
+    quickBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      if (!S.doc || !S.workbenchContext?.project) return;
+      quickBtn.disabled = true;
+      try { await actions.bindCanvasToProject(S.doc.id, S.workbenchContext); } catch (err) { toast(plainText(err.message || '关联没成功'), 'bad'); }
+      finally { quickBtn.disabled = false; }
+      renderWbChip();
+    });
+    chip.appendChild(quickBtn);
+
+    const importBtn = document.createElement('button');
+    importBtn.type = 'button';
+    importBtn.id = 'btnImportToWb';
+    importBtn.textContent = '收进项目';
+    importBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      actions.importToWorkbench();
+    });
+    chip.appendChild(importBtn);
+    document.body.appendChild(chip);
   }
-  bus.emit('WB_CONTEXT_CHANGED', S.workbenchContext);
+
+  const verTxt = wbVersionText(S.doc?.version);
+  const verSuffix = verTxt ? (' · ' + verTxt) : '';
+  let label = '';
+  let mismatch = false;
+  if (hasBound) {
+    const bName = boundName || '当前项目';
+    mismatch = Boolean(wbProj && boundName && wbProj !== boundName);
+    label = mismatch ? ('这张属于「' + bName + '」') : ('已关联：' + bName + verSuffix);
+    chip.title = mismatch
+      ? ('这张画布关联的是项目「' + bName + '」，工作台当前项目是「' + wbProj + '」。点这里可切换画布或改关联。')
+      : ('这张画布已关联项目「' + bName + '」。点这里可切换画布或取消关联。');
+  } else {
+    label = wbProj ? '未关联项目' : '自由画布 · 未关联项目';
+    chip.title = wbProj
+      ? ('这张画布还没关联项目。点右边「关联」放进当前项目「' + wbProj + '」，或点文字切换别的画布。')
+      : '这张画布还没关联项目（自由画布）。点这里查看画布列表。';
+  }
+  chip.dataset.mismatch = mismatch ? '1' : '0';
+  const txt = chip.querySelector('.hb-wb-chip-txt');
+  if (txt) txt.textContent = label;
+
+  const quickBtn = $('#btnQuickBindWb');
+  if (quickBtn) {
+    const showQuick = Boolean(!hasBound && wbProj && S.doc);
+    quickBtn.style.display = showQuick ? '' : 'none';
+    if (showQuick) {
+      quickBtn.textContent = '关联';
+      quickBtn.title = '把当前这张画布关联到工作台项目「' + wbProj + '」';
+    }
+  }
+  const importBtn = $('#btnImportToWb');
+  if (importBtn) importBtn.title = wbProj ? ('把选中的图片/视频放进项目「' + wbProj + '」') : '把选中的图片/视频放进工作台项目（先在工作台选项目）';
 }
-function renderSaveBadge(state) {
-  const el = $('#saveStateBadge');
-  if (!el) return;
-  el.dataset.state = state;
-  const map = {
-    saved: '已保存', dirty: '有改动待保存', saving: '保存中…', error: '保存没成 · 点重试',
-  };
-  el.textContent = map[state] || '已保存';
+
+function isCanvasSwitchOpen() {
+  const pop = $('#canvasSwitchPop');
+  return Boolean(pop && !pop.classList.contains('hidden'));
+}
+
+function closeCanvasSwitchPanel() {
+  const pop = $('#canvasSwitchPop');
+  if (pop) pop.classList.add('hidden');
+  _cspOpen = false;
+  $('#btnCanvasSwitch')?.classList.remove('active');
+  $('#btnCanvasSwitch')?.setAttribute('aria-expanded', 'false');
+}
+
+function fmtRelTime(ts) {
+  const t = Number(ts) || 0;
+  if (!t) return '';
+  const diff = Math.max(0, Date.now() - t);
+  const m = Math.floor(diff / 60000);
+  if (m < 1) return '刚刚';
+  if (m < 60) return m + ' 分钟前';
+  const h = Math.floor(m / 60);
+  if (h < 24) return h + ' 小时前';
+  const d = Math.floor(h / 24);
+  if (d < 30) return d + ' 天前';
+  const dt = new Date(t);
+  return (dt.getMonth() + 1) + '月' + dt.getDate() + '日';
+}
+
+function ensureCanvasSwitchDom() {
+  let pop = $('#canvasSwitchPop');
+  if (pop) return pop;
+  pop = document.createElement('div');
+  pop.id = 'canvasSwitchPop';
+  pop.className = 'hb-canvas-pop hidden';
+  pop.setAttribute('role', 'dialog');
+  pop.setAttribute('aria-label', '画布列表与项目关联');
+  pop.innerHTML = `
+    <div class="hb-csp-head"><span>画布与项目</span><span class="hb-csp-head-sub" id="cspCountHint"></span></div>
+    <div class="hb-csp-proj-slot"><div id="cspProjWrap"></div></div>
+    <div class="hb-csp-mid">
+      <div class="hb-csp-tabs" id="cspTabs"></div>
+      <input id="cspSearch" class="hb-csp-input hb-csp-search-full" type="text" placeholder="搜画布名或项目名">
+      <div class="hb-csp-list" id="cspList"></div>
+    </div>
+    <div class="hb-csp-foot-new">
+      <label class="hb-csp-check" id="cspNewBindWrap" style="display:none">
+        <input type="checkbox" id="cspNewBind" checked><span id="cspNewBindLabel"></span>
+      </label>
+      <div class="hb-csp-newrow">
+        <input id="cspNewTitle" class="hb-csp-input" type="text" maxlength="60" placeholder="新画布名字（留空自动起名）">
+        <button type="button" class="hb-csp-btn primary" id="cspBtnCreate">${icon('plus', 14)} 新建</button>
+      </div>
+    </div>`;
+
+  pop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  pop.addEventListener('error', (e) => {
+    const m = e.target;
+    if (!m || (m.tagName !== 'IMG' && m.tagName !== 'VIDEO')) return;
+    const thumbBox = m.closest('.hb-csp-thumb');
+    if (thumbBox) thumbBox.innerHTML = icon('layers', 17);
+  }, true);
+  pop.addEventListener('click', async (e) => {
+    const tabBtn = e.target.closest('[data-csp-tab]');
+    if (tabBtn) { _cspFilter = tabBtn.dataset.cspTab; renderCanvasSwitchPanel(); return; }
+    if (e.target.closest('#cspBtnCreate')) { await createCanvasFromPanel(); return; }
+    const actBtn = e.target.closest('[data-csp-act]');
+    if (actBtn) {
+      e.stopPropagation();
+      const act = actBtn.dataset.cspAct;
+      const row = actBtn.closest('[data-csp-id]');
+      const id = row ? row.dataset.cspId : (S.doc && S.doc.id);
+      try {
+        if (act === 'open' && id) {
+          closeCanvasSwitchPanel();
+          if (!S.doc || S.doc.id !== id) await actions.openCanvas(id);
+          return;
+        }
+        if (act === 'rename' && id) {
+          const item = (S.canvases || []).find((c) => c.id === id);
+          const curTitle = (S.doc && S.doc.id === id && S.doc.title) || (item && item.title) || '';
+          const next = await promptCanvasRename(curTitle);
+          if (next && next !== curTitle) {
+            await actions.renameCanvas(next, id);
+            toast('名字改好了', 'ok', 1800);
+          }
+          if (isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+          return;
+        }
+        if (act === 'dup' && id) {
+          closeCanvasSwitchPanel();
+          await actions.duplicateCanvas(id);
+          return;
+        }
+        if (act === 'del' && id) {
+          const done = await actions.deleteCanvas(id);
+          if (done && isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+          return;
+        }
+        if (act === 'bind-wb' && S.doc) {
+          const res = await actions.bindCanvasToProject(S.doc.id, S.workbenchContext);
+          if (res && res.ok) UiPrefs.set('followProject', true);
+          if (isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+          return;
+        }
+        if (act === 'goto-wb-canvas') {
+          closeCanvasSwitchPanel();
+          await actions.openProjectCanvas(S.workbenchContext, { focusActive: false });
+          return;
+        }
+        if (act === 'unbind' && S.doc) {
+          await actions.unbindCanvasProject(S.doc.id);
+          UiPrefs.set('followProject', false);
+          if (isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+          return;
+        }
+      } catch (err) {
+        toast(plainText((err && err.message) || '操作没成功'), 'bad');
+      }
+      return;
+    }
+  });
+
+  pop.addEventListener('change', (e) => {
+    if (e.target && e.target.id === 'cspFollow') {
+      UiPrefs.set('followProject', Boolean(e.target.checked));
+      renderCanvasSwitchPanel();
+    }
+  });
+  pop.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'cspSearch') {
+      _cspQuery = e.target.value || '';
+      renderCspListOnly();
+    }
+  });
+  pop.addEventListener('keydown', (e) => {
+    if (e.target && e.target.id === 'cspNewTitle' && e.key === 'Enter') {
+      e.preventDefault();
+      createCanvasFromPanel().catch((err) => toast(plainText(err.message || '新建没成功'), 'bad'));
+    }
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    if (!isCanvasSwitchOpen()) return;
+    if (e.target.closest('#canvasSwitchPop') || e.target.closest('#btnCanvasSwitch') || e.target.closest('#wbContextChip')) return;
+    closeCanvasSwitchPanel();
+  }, true);
+  window.addEventListener('resize', () => { if (isCanvasSwitchOpen()) closeCanvasSwitchPanel(); });
+
+  document.body.appendChild(pop);
+  return pop;
+}
+
+function openCanvasSwitchPanel(focusProject = false) {
+  const pop = ensureCanvasSwitchDom();
+  const willOpen = pop.classList.contains('hidden');
+  if (!willOpen && !focusProject) { closeCanvasSwitchPanel(); return; }
+  closeMenusOtherThanSwitch();
+  pop.classList.remove('hidden');
+  _cspOpen = true;
+  $('#btnCanvasSwitch')?.classList.add('active');
+  $('#btnCanvasSwitch')?.setAttribute('aria-expanded', 'true');
+  positionCanvasSwitchPop();
+  actions.refreshCanvases().catch(() => {}).finally(() => {
+    if (isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+  });
+  renderCanvasSwitchPanel();
+  if (!focusProject) setTimeout(() => { $('#cspSearch')?.focus(); }, 30);
+}
+
+function closeMenusOtherThanSwitch() {
+  const ctx = $('#ctxMenu');
+  if (ctx) ctx.innerHTML = '';
+  $('#addMenu')?.classList.add('hidden');
+  $('#mentionMenu')?.classList.add('hidden');
+}
+
+function positionCanvasSwitchPop() {
+  const pop = $('#canvasSwitchPop');
+  const anchor = $('#btnCanvasSwitch') || $('#topbar');
+  if (!pop || !anchor) return;
+  const r = anchor.getBoundingClientRect();
+  const top = $('#topbar') ? ($('#topbar').getBoundingClientRect().bottom + 8) : (r.bottom + 8);
+  const w = Math.min(412, window.innerWidth - 24);
+  let left = Math.round(r.left);
+  if (left + w > window.innerWidth - 12) left = Math.max(12, window.innerWidth - w - 12);
+  pop.style.top = Math.max(12, Math.round(top)) + 'px';
+  pop.style.left = Math.max(12, left) + 'px';
+}
+
+function renderCspProjCard() {
+  const wrap = $('#cspProjWrap');
+  if (!wrap) return;
+  const doc = S.doc;
+  const boundName = String(doc?.projectName || '').trim();
+  const hasBound = Boolean(String(doc?.projectId || '').trim() || boundName);
+  const wbProj = String(S.workbenchContext?.project || '').trim();
+  const follow = UiPrefs.get('followProject', true) !== false;
+  const verTxt = wbVersionText(doc?.version);
+  const curMatchesWb = hasBound && wbProj && (boundName === wbProj || !boundName);
+
+  const lines = [];
+  if (doc) {
+    lines.push(hasBound
+      ? '当前画布已关联：<b>' + esc(boundName || '当前项目') + '</b>' + (verTxt ? ' · ' + esc(verTxt) : '')
+      : '当前画布：<b>未关联项目</b>（自由画布，不会被自动切走）');
+  }
+  lines.push(wbProj
+    ? '工作台当前项目：<b>' + esc(wbProj) + '</b>'
+    : '工作台当前还没选项目（在工作台左侧选好项目后，画布可自动跟着切）');
+
+  const acts = [];
+  if (wbProj && (!hasBound || !curMatchesWb)) {
+    acts.push('<button type="button" class="hb-csp-btn primary" data-csp-act="bind-wb">关联当前画布到「' + esc(wbProj) + '」</button>');
+    acts.push('<button type="button" class="hb-csp-btn" data-csp-act="goto-wb-canvas">切到该项目的画布</button>');
+  } else if (hasBound) {
+    acts.push('<button type="button" class="hb-csp-btn" data-csp-act="unbind">取消关联（变自由画布）</button>');
+  } else if (!wbProj) {
+    acts.push('<span style="font-size:11.5px;color:var(--md-ink3,var(--text-3))">去工作台左边点选一个项目，再回来点「关联」</span>');
+  }
+
+  wrap.innerHTML = `
+    <div class="hb-csp-projcard">
+      <div class="hb-csp-proj-top">
+        <span>项目关联</span>
+        <label class="hb-csp-switch" title="工作台切换项目时，自动切到该项目对应的画布"><input type="checkbox" id="cspFollow" ${follow ? 'checked' : ''}>跟随工作台项目</label>
+      </div>
+      ${lines.map((l) => `<div class="hb-csp-proj-line">${l}</div>`).join('')}
+      ${acts.length ? `<div class="hb-csp-proj-actions">${acts.join('')}</div>` : ''}
+    </div>`;
+
+  const newBindWrap = $('#cspNewBindWrap');
+  const newBindLabel = $('#cspNewBindLabel');
+  if (newBindWrap && newBindLabel) {
+    newBindWrap.style.display = wbProj ? '' : 'none';
+    newBindLabel.textContent = '新建的画布关联到当前项目「' + wbProj + '」';
+  }
+}
+
+const _cspThumbCache = new Map();
+let _cspThumbJob = 0;
+
+function cspThumbMarkup(t) {
+  if (!t || !t.src) return icon('layers', 17);
+  if (t.kind === 'video') return `<video src="${esc(t.src)}" muted playsinline preload="metadata"></video>`;
+  return `<img src="${esc(t.src)}" loading="lazy" draggable="false" alt="">`;
+}
+
+function cspCoverFromDoc(doc) {
+  const nodes = Array.isArray(doc?.nodes) ? doc.nodes : [];
+  for (const n of nodes) {
+    for (const a of n.assets || []) {
+      if (a && a.id && a.kind !== 'video' && a.kind !== 'audio') return { kind: 'img', src: mediaUrl(a.id) };
+    }
+  }
+  for (const n of nodes) {
+    for (const a of n.assets || []) {
+      if (a && a.kind === 'video' && (a.coverId || a.previewId)) return { kind: 'img', src: mediaUrl(a.coverId || a.previewId) };
+    }
+  }
+  for (const n of nodes) {
+    for (const a of n.assets || []) {
+      if (a && a.id && a.kind === 'video') return { kind: 'video', src: mediaUrl(a.id) };
+    }
+  }
+  for (const n of nodes) {
+    if (n && n.kind === 'image' && n.activeAssetId) return { kind: 'img', src: mediaUrl(n.activeAssetId) };
+  }
+  return null;
+}
+
+function applyCspThumbToRow(id, updatedAt, t) {
+  if (!t || !isCanvasSwitchOpen()) return;
+  const listEl = $('#cspList');
+  if (!listEl) return;
+  const row = Array.from(listEl.querySelectorAll('[data-csp-id]')).find((r) => r.dataset.cspId === id);
+  if (!row || String(row.dataset.updated || '') !== String(updatedAt || '')) return;
+  const box = row.querySelector('.hb-csp-thumb');
+  if (box) box.innerHTML = cspThumbMarkup(t);
+}
+
+async function hydrateCspThumbs(items) {
+  const job = ++_cspThumbJob;
+  const pending = items.filter((c) => c && c.id && !c.cover && Number(c.nodeCount) > 0).slice(0, 12);
+  for (const c of pending) {
+    const key = `${c.id}@${c.updatedAt || 0}`;
+    if (_cspThumbCache.has(key)) {
+      applyCspThumbToRow(c.id, c.updatedAt, _cspThumbCache.get(key));
+      continue;
+    }
+    try {
+      const res = await api('/api/canvases/' + encodeURIComponent(c.id));
+      const t = cspCoverFromDoc(res && (res.canvas || res));
+      _cspThumbCache.set(key, t);
+      if (job !== _cspThumbJob) continue;
+      applyCspThumbToRow(c.id, c.updatedAt, t);
+    } catch {
+      _cspThumbCache.set(key, null);
+    }
+  }
+}
+
+function renderCspListOnly() {
+  const listEl = $('#cspList');
+  if (!listEl) return;
+  const curId = S.doc?.id || '';
+  const q = _cspQuery.trim().toLowerCase();
+  const wbProj = String(S.workbenchContext?.project || '').trim();
+  let items = Array.isArray(S.canvases) ? S.canvases.slice() : [];
+  if (_cspFilter === 'project' && wbProj) {
+    items = items.filter((c) => (c.projectName && c.projectName === wbProj) || (c.title && (c.title === wbProj || c.title.startsWith(wbProj + ' ·'))));
+  }
+  if (q) {
+    items = items.filter((c) => String(c.title || '').toLowerCase().includes(q) || String(c.projectName || '').toLowerCase().includes(q));
+  }
+  const hint = $('#cspCountHint');
+  if (hint) hint.textContent = '共 ' + (S.canvases || []).length + ' 张';
+
+  if (!items.length) {
+    listEl.innerHTML = '<div class="hb-csp-empty">' + (q ? '没找到名字里带「' + esc(_cspQuery.trim()) + '」的画布' : '这一栏还没有画布，下方输入名字点「新建」就能建一张') + '</div>';
+    return;
+  }
+  listEl.innerHTML = items.map((c) => {
+    const pname = String(c.projectName || '').trim();
+    const tag = pname
+      ? '<span class="hb-csp-tag" title="所属项目：' + esc(pname) + '">' + esc(pname) + '</span>'
+      : '<span class="hb-csp-tag free">自由画布</span>';
+    const thumb = cspThumbMarkup(c.cover ? { kind: 'img', src: mediaUrl(c.cover) } : null);
+    return `<div class="hb-csp-item${c.id === curId ? ' cur' : ''}" data-csp-id="${esc(c.id)}" data-updated="${esc(String(c.updatedAt || 0))}" data-csp-row="1">
+      <div class="hb-csp-thumb" data-csp-act="open">${thumb}</div>
+      <div class="hb-csp-item-main" data-csp-act="open" style="cursor:pointer">
+        <div class="hb-csp-item-title"><span class="hb-csp-item-name">${esc(c.title || '未命名画布')}</span>${c.id === curId ? '<span class="hb-csp-cur-pill">当前</span>' : ''}</div>
+        <div class="hb-csp-item-sub">${tag}<span>${Number(c.nodeCount) || 0} 个节点 · ${esc(fmtRelTime(c.updatedAt))}</span></div>
+      </div>
+      <div class="hb-csp-item-acts">
+        <button type="button" class="hb-csp-iconbtn" data-csp-act="rename" title="重命名这张画布">${icon('edit', 14)}</button>
+        <button type="button" class="hb-csp-iconbtn" data-csp-act="dup" title="复制一张副本">${icon('copy', 14)}</button>
+        <button type="button" class="hb-csp-iconbtn danger" data-csp-act="del" title="删掉这张画布">${icon('trash', 14)}</button>
+      </div>
+    </div>`;
+  }).join('');
+  hydrateCspThumbs(items);
+}
+
+function renderCanvasSwitchPanel() {
+  if (!isCanvasSwitchOpen()) return;
+  renderCspProjCard();
+  const tabs = $('#cspTabs');
+  if (tabs) {
+    const wbProj = String(S.workbenchContext?.project || '').trim();
+    if (!wbProj && _cspFilter === 'project') _cspFilter = 'all';
+    tabs.innerHTML = `<button type="button" class="hb-csp-tab ${_cspFilter === 'all' ? 'active' : ''}" data-csp-tab="all">全部画布</button>`
+      + (wbProj ? `<button type="button" class="hb-csp-tab ${_cspFilter === 'project' ? 'active' : ''}" data-csp-tab="project">当前项目</button>` : '');
+  }
+  renderCspListOnly();
+}
+
+async function createCanvasFromPanel() {
+  const input = $('#cspNewTitle');
+  const bindCb = $('#cspNewBind');
+  let title = String(input?.value || '').trim().slice(0, 60);
+  const wbProj = String(S.workbenchContext?.project || '').trim();
+  const doBind = Boolean(bindCb && bindCb.checked && wbProj);
+  if (!title) title = doBind ? (wbProj + ' 新画布') : '未命名画布';
+  let meta = {};
+  if (doBind) {
+    const info = await actions.resolveProjectInfo(S.workbenchContext);
+    meta = { projectId: info.projectId, projectName: info.projectName, version: info.version };
+  }
+  if (input) input.value = '';
+  closeCanvasSwitchPanel();
+  await actions.createCanvas(title, meta);
+  toast('已新建画布', 'ok', 2000);
+}
+
+function promptCanvasRename(curTitle) {
+  return new Promise((resolve) => {
+    const wrap = document.createElement('div');
+    wrap.innerHTML = `<label class="hb-csp-field-label" for="cspRenameInput">画布名称</label><input id="cspRenameInput" class="hb-csp-input" type="text" maxlength="60" style="width:100%;height:38px;box-sizing:border-box">`;
+    let done = false;
+    const finish = (val) => { if (!done) { done = true; resolve(val); } };
+    const card = openModal({
+      title: '重命名画布',
+      width: 420,
+      bodyEl: wrap,
+      footerHtml: `<button type="button" class="hb-soft-btn" data-close-modal style="height:36px;padding:0 18px">取消</button><button type="button" class="hb-primary-btn" id="cspRenameOk">保存名字</button>`,
+      onMount: (el) => {
+        const inp = el.querySelector('#cspRenameInput');
+        if (inp) {
+          inp.value = curTitle || '';
+          setTimeout(() => { inp.focus(); inp.select(); }, 40);
+          inp.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              const v = String(inp.value || '').trim();
+              finish(v || null);
+              card.closeModal();
+            }
+          });
+        }
+        el.querySelector('#cspRenameOk')?.addEventListener('click', () => {
+          const v = String(inp?.value || '').trim();
+          finish(v || null);
+          card.closeModal();
+        });
+      },
+      onClose: () => finish(null),
+    });
+  });
+}
+
+function scheduleFollowProject() {
+  if (_followTimer) clearTimeout(_followTimer);
+  _followTimer = setTimeout(() => { _followTimer = null; followWorkbenchProject(); }, 380);
+}
+
+async function followWorkbenchProject() {
+  if (!UiPrefs.get('followProject', true)) return;
+  const ctx = S.workbenchContext || {};
+  const wbProj = String(ctx.project || '').trim();
+  const key = wbContextKeyOf(ctx);
+  if (!wbProj || !key || key === _lastWbProjectKey) return;
+  if (_followBusy) { scheduleFollowProject(); return; }
+  _lastWbProjectKey = key;
+  _followBusy = true;
+  try {
+    await actions.openProjectCanvas({ project: wbProj, dir: ctx.dir || '', version: ctx.version || '' }, { focusActive: false });
+    toast('已跟随工作台切到项目「' + wbProj + '」的画布', 'info', 2400);
+  } catch (err) {
+    console.warn('跟随工作台项目切换画布没成功', err);
+  } finally {
+    _followBusy = false;
+  }
+  renderWbChip();
 }
 
 function renderNativePill(st) {
@@ -197,11 +696,28 @@ function hasVisibleModalLayer() {
 function hasVisibleCanvasMenu() {
   const ctx = $('#ctxMenu');
   if (ctx && ctx.children.length > 0) return true;
+  if (isCanvasSwitchOpen()) return true;
   const add = $('#addMenu');
   return Boolean(add && !add.classList.contains('hidden') && getComputedStyle(add).display !== 'none');
 }
 
 function bindTopbar() {
+  const swBtn = $('#btnCanvasSwitch');
+  if (swBtn) {
+    swBtn.innerHTML = icon('layers', 14) + '<span>画布</span>' + icon('chevronDown', 13);
+    swBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCanvasSwitchPanel(false);
+    });
+  }
+  bus.on(EV.CANVAS_META_CHANGED, () => {
+    renderWbChip();
+    if (isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+  });
+  bus.on(EV.CANVAS_LOADED, () => {
+    renderWbChip();
+    if (isCanvasSwitchOpen()) renderCanvasSwitchPanel();
+  });
   const titleInput = $('#canvasTitleInput');
   if (titleInput) {
     titleInput.value = S.doc?.title || 'HeronBo 画布';
@@ -230,10 +746,6 @@ function bindTopbar() {
   };
   bus.on(EV.CANVAS_CHANGED, () => { updateEmptyVisibility(); syncHistoryDisabled(); });
   bus.on(EV.CANVAS_LOADED, syncHistoryDisabled);
-  bus.on(EV.SAVE_STATE, ({ state }) => renderSaveBadge(state));
-  $('#saveStateBadge')?.addEventListener('click', () => {
-    if (S.saveState === 'error' || S.saveState === 'dirty') actions.saveNow().then(() => toast('已经保存好了', 'ok')).catch((e) => toast(e.message, 'bad'));
-  });
 
   renderNativePill(S.nativeStatus || {});
   bus.on(EV.NATIVE_STATUS, (st) => renderNativePill(st || S.nativeStatus));
@@ -425,8 +937,12 @@ function bindComposerShellButtons() {
     if (mode === 'ref') {
       const assets = await actions.uploadFiles(files, { createNodes: false });
       let added = 0;
-      for (const a of assets) {
-        if (a.kind === 'audio') continue;
+      for (const a of (assets || [])) {
+        if (!a || !a.id) continue;
+        if (a.kind === 'audio') {
+          if (M.composer?.addRefAsset?.(a.id)) added++;
+          continue;
+        }
         if (!S.composerDraft.refAssetIds.includes(a.id)) { S.composerDraft.refAssetIds.push(a.id); added++; }
         M.composer?.addRefAsset?.(a.id);
       }
@@ -463,7 +979,7 @@ function bindKeyboardAndDrop() {
         if (e.target && typeof e.target.blur === 'function') e.target.blur();
         return;
       }
-      if (hasVisibleCanvasMenu()) { hideMenus(); return; }
+      if (hasVisibleCanvasMenu()) { closeCanvasSwitchPanel(); hideMenus(); return; }
       actions.clearSelection();
       hideMenus();
       return;
@@ -477,6 +993,7 @@ function bindKeyboardAndDrop() {
     if (editing) return;
 
     // 菜单开着时只放行删除键（删选中项并收起菜单），其它画布快捷键不穿透
+    if (isCanvasSwitchOpen()) return;
     if (hasVisibleCanvasMenu() && e.key !== 'Backspace' && e.key !== 'Delete') return;
 
     if (mod && e.key.toLowerCase() === 'z') {
@@ -515,12 +1032,9 @@ function bindKeyboardAndDrop() {
     if (e.key === 'Delete' || e.key === 'Backspace') {
       // 非输入状态下始终拦掉退格默认行为，避免老内核浏览器把退格当成后退上一页
       e.preventDefault();
-      if (S.selEdge) {
-        actions.removeEdge(S.selEdge);
-        hideMenus();
-        return;
-      }
-      if (S.sel.size) actions.removeNodes(Array.from(S.sel));
+      e.stopPropagation();
+      if (S.selEdge) actions.removeEdge(S.selEdge);
+      else if (S.sel.size) actions.removeNodes(Array.from(S.sel));
       hideMenus();
       return;
     }
@@ -652,7 +1166,8 @@ async function boot() {
     if (d && d.type === 'hb:canvas-context') applyWorkbenchContext(d);
     if (d && d.type === 'hb:goto-project-canvas') {
       applyWorkbenchContext(d);
-      actions.openProjectCanvas(d).catch((err) => toast(plainText(err.message || '打开项目画布没成功'), 'info'));
+      _lastWbProjectKey = wbContextKeyOf(S.workbenchContext);
+      actions.openProjectCanvas(d, { focusActive: true }).catch((err) => toast(plainText(err.message || '打开项目画布没成功'), 'info'));
     }
   });
   const bootParams = new URLSearchParams(window.location.search);
@@ -703,9 +1218,29 @@ async function boot() {
   applyTheme(UiPrefs.get('theme', 'light') === 'dark' ? 'dark' : 'light', false);
   const params = new URLSearchParams(location.search);
   const wanted = params.get('canvas') || '';
+  const inFrameBoot = (() => { try { return window.parent !== window; } catch { return true; } })();
+  if (!wanted && inFrameBoot) {
+    const beforeAt = Number(S.workbenchContext?.receivedAt) || 0;
+    try { window.parent.postMessage({ type: 'hb:canvas-context-request' }, window.location.origin); } catch {}
+    await new Promise((resolve) => {
+      const t0 = Date.now();
+      const tick = () => {
+        if ((Number(S.workbenchContext?.receivedAt) || 0) > beforeAt || Date.now() - t0 >= 500) return resolve();
+        setTimeout(tick, 40);
+      };
+      tick();
+    });
+  }
   let opened = false;
   if (wanted && S.canvases.some((c) => c.id === wanted)) {
     try { await actions.openCanvas(wanted); opened = true; } catch {}
+  }
+  if (!opened && UiPrefs.get('followProject', true) && String(S.workbenchContext?.project || '').trim() && wbContextKeyOf(S.workbenchContext)) {
+    _lastWbProjectKey = wbContextKeyOf(S.workbenchContext);
+    try {
+      await actions.openProjectCanvas(S.workbenchContext, { focusActive: false });
+      opened = true;
+    } catch {}
   }
   if (!opened && S.canvases.length) {
     const lastId = String(UiPrefs.get('lastCanvasId', '') || '');

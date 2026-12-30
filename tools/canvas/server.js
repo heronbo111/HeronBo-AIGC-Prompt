@@ -17,7 +17,7 @@ const { DoubaoWorkGateway } = require('./lib/doubaowork');
 const { CliGateway } = require('./lib/cli_gateway');
 const { resolveCliExe } = require('./lib/cli_bridge');
 const { listCliModels } = require('./lib/cli_models');
-const { TaskManager } = require('./lib/tasks');
+const { TaskManager, dialogUsageCost } = require('./lib/tasks');
 const { SkillLibrary } = require('./lib/skills');
 const { DEFAULT_PRICING } = require('./lib/pricing');
 const { catalog: modelCatalog, sanitizeProvider, resolveModel, listProviders, refLimitsFor, normalizeGenerateParams } = require('./lib/models');
@@ -30,6 +30,8 @@ const { getNativeBridge, humanizeError } = require('./lib/doubao-native');
 const PKG = require('./package.json');
 
 const ROOT = __dirname;
+// 启动时记录一份 server.js 内容指纹，供创作台识别当前画布后端是否为最新代码。
+const SELF_STAMP = crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex').slice(0, 16);
 const DATA_ROOT = process.env.CANVAS_ROOT || __dirname;
 const PUBLIC_DIR = path.join(ROOT, 'public');
 const V2_DIR = path.join(PUBLIC_DIR, 'v2');
@@ -714,6 +716,8 @@ async function handleApi(req, res, url) {
       version: PKG.version,
       desktop: process.env.HERONBO_DESKTOP === '1',
       pid: process.pid,
+      ppid: process.ppid,
+      stamp: SELF_STAMP,
     });
   }
   if (!requireToken(req, res)) return;
@@ -766,6 +770,7 @@ async function handleApi(req, res, url) {
       return json(res, 502, { ok: false, error: msg, message: msg });
     }
   }
+
 
   // 模型清单：豆包原生档位 + 即梦画布 CLI + config.json 里配的外部渠道，前端下拉直接照这份渲染。
   if (pathname === '/api/models' && req.method === 'GET') {
@@ -1702,11 +1707,18 @@ async function handleApi(req, res, url) {
       let usedImages = 0;
       let usedVideos = 0;
       let overCap = 0;
+      let usedAudios = 0;
       for (const raw of candidateRefs) {
         const id = String(raw || '').trim();
         if (!id || !/^[A-Za-z0-9_-]{1,80}$/.test(id) || refAssetIds.includes(id)) continue;
         const asset = store.getAsset(id);
-        if (asset && asset.kind === 'audio') continue;
+        if (asset && asset.kind === 'audio') {
+          if (kind === 'video' && usedAudios < 3 && refAssetIds.length < maxTotal) {
+            usedAudios += 1;
+            refAssetIds.push(id);
+          }
+          continue;
+        }
         if (asset && asset.kind === 'video') {
           if (kind === 'image' || usedVideos >= maxVideos || refAssetIds.length >= maxTotal) { overCap += 1; continue; }
           usedVideos += 1;
@@ -1724,6 +1736,60 @@ async function handleApi(req, res, url) {
       : prompt;
     const qualityLabel = hasQualityParam ? String(quality || '').toUpperCase() : '';
 
+    // 视频挂了声音参考时，不走画布原生直连（原生画布不收音频），自动改走豆包对话 video_generation 通道。
+    const audioCandidateSet = new Set();
+    const rawAudioIds = Array.isArray(body.audioRefAssetIds)
+      ? body.audioRefAssetIds
+      : (Array.isArray(rawParams.audioRefAssetIds) ? rawParams.audioRefAssetIds : []);
+    const registerAudioId = (rawId) => {
+      const id = String(rawId || '').trim();
+      if (!id || audioCandidateSet.has(id)) return;
+      const asset = store.getAsset(id);
+      if (asset && asset.kind === 'audio') audioCandidateSet.add(id);
+    };
+    candidateRefs.forEach(registerAudioId);
+    rawAudioIds.forEach(registerAudioId);
+    if (kind === 'video' && !modelRef.external) {
+      const bodyCanvasId = String(body.canvasId || '').trim();
+      const bodyNodeId = String(body.nodeId || '').trim();
+      if (bodyCanvasId && bodyNodeId) {
+        try {
+          const cDoc = await store.readCanvas(bodyCanvasId);
+          if (cDoc) {
+            const fromIds = (cDoc.edges || []).filter((e) => e && e.to === bodyNodeId).map((e) => String(e.from));
+            for (const fid of fromIds) {
+              const upNode = (cDoc.nodes || []).find((n) => n && n.id === fid);
+              if (!upNode) continue;
+              const upAssets = Array.isArray(upNode.assets) ? upNode.assets : [];
+              const activeUp = upAssets.find((a) => a && a.id && String(a.id) === String(upNode.activeAssetId)) || upAssets[0];
+              if (activeUp && (activeUp.kind === 'audio' || String(activeUp.mime || '').startsWith('audio/'))) {
+                registerAudioId(activeUp.id);
+              }
+            }
+          }
+        } catch {}
+      }
+    }
+    const hasAudioRef = kind === 'video' && !modelRef.external && audioCandidateSet.size > 0;
+    const audioRefIds = hasAudioRef ? Array.from(audioCandidateSet).slice(0, 3) : [];
+    const checkDialogCliReady = () => {
+      const exe = resolveCliExe();
+      if (!exe || !fs.existsSync(exe)) {
+        return '这台电脑没找到豆包命令行程序，暂时没法提交这次生成。可以先去工作台「设置」里检查豆包命令行。';
+      }
+      try {
+        const acc = JSON.parse(fs.readFileSync(path.join(process.env.LOCALAPPDATA || '', 'doubao_cli', 'doubao-cli-pc-login', 'account'), 'utf8'));
+        if (!acc || !acc.user_id) throw new Error('no uid');
+      } catch {
+        return '豆包还没登录账号，暂时没法提交这次生成。请先去工作台「设置」里登录豆包。';
+      }
+      return '';
+    };
+    if (hasAudioRef) {
+      const cliErr = checkDialogCliReady();
+      if (cliErr) warnings.push(cliErr);
+    }
+
     // 未确认（缺失、false、0、1、字符串 'true' 等一律算未确认）：只返回预检，不建任务、不改画布、不提交桥。
     if (!confirmed) {
       let st = null;
@@ -1732,7 +1798,7 @@ async function handleApi(req, res, url) {
           st = { ok: true, mock: true, freeCount: 10 };
         } else {
           try { st = await getNativeBridge(store).status({ refreshModels: false }); } catch { st = null; }
-          if (st && st.ok === false) warnings.push(st.message ? cleanUserText(st.message) : '还没连上豆包工作，确认前请先打开豆包工作');
+          if (!hasAudioRef && st && st.ok === false) warnings.push(st.message ? cleanUserText(st.message) : '还没连上豆包工作，确认前请先打开豆包工作');
         }
       }
       const isMock = process.env.HERONBO_NATIVE_MOCK === '1' || Boolean(st && st.mock);
@@ -1740,6 +1806,8 @@ async function handleApi(req, res, url) {
       if (!modelRef.external) {
         if (isMock) {
           costText = kind === 'video' ? '演示模式：本机模拟出片，不会扣豆包次数' : '演示模式：本机模拟出图，不会扣豆包次数';
+        } else if (kind === 'video' && hasAudioRef) {
+          costText = dialogUsageCost({ model: effectiveModelId, quality, duration, ratio }, config.pricing).costText;
         } else if (kind === 'video') {
           const freeCount = st && st.freeCount != null ? Number(st.freeCount) : null;
           costText = freeCount != null
@@ -1773,6 +1841,7 @@ async function handleApi(req, res, url) {
           duration: kind === 'video' ? duration : (Number(duration) || 10),
           count: kind === 'image' ? count : 1,
           transparent,
+          audioRefIds: audioRefIds.slice(),
           refCount: refAssetIds.length,
           refAssetIds: refAssetIds.slice(),
           subjectIds: subjectIds.slice(),
@@ -1780,6 +1849,10 @@ async function handleApi(req, res, url) {
           warnings,
           freeCount: st && st.freeCount != null ? st.freeCount : (isMock ? 10 : null),
           mock: isMock,
+          billingMode: (hasAudioRef && kind === 'video' && !modelRef.external && !isMock) ? 'usage_plan' : '',
+          usagePoints: (hasAudioRef && kind === 'video' && !modelRef.external)
+            ? dialogUsageCost({ model: effectiveModelId, quality, duration, ratio }, config.pricing).points
+            : 0,
           costText,
         },
       });
@@ -1788,8 +1861,13 @@ async function handleApi(req, res, url) {
     const useCliFallback = !modelRef.external
       && String(body.engine || '').trim().toLowerCase() === 'cli'
       && (String(config.generator || '').trim().toLowerCase() === 'cli' || config.allowCliFallback === true);
-    const targetEngine = modelRef.external ? 'provider' : (useCliFallback ? 'cli' : 'native');
+    const targetEngine = hasAudioRef ? 'cli' : (modelRef.external ? 'provider' : (useCliFallback ? 'cli' : 'native'));
     const taskModel = modelRef.external ? modelRef.fullId : effectiveModelId;
+
+    if (hasAudioRef) {
+      const cliErr = checkDialogCliReady();
+      if (cliErr) return json(res, 502, { ok: false, error: cliErr, message: cliErr });
+    }
 
     if (targetEngine === 'native' && process.env.HERONBO_NATIVE_MOCK !== '1') {
       let nativeSt = null;
@@ -1878,6 +1956,8 @@ async function handleApi(req, res, url) {
         duration: nodeParams.duration,
         transparent,
         refAssetIds: refAssetIds.slice(),
+        audioRefIds: audioRefIds.slice(),
+        dialogRefAssetIds: hasAudioRef ? refAssetIds.slice() : [],
         subjectIds: subjectIds.slice(),
         tool: '',
         toolParams: {},
@@ -1893,6 +1973,7 @@ async function handleApi(req, res, url) {
           duration: nodeParams.duration,
           transparent,
           refAssetIds: refAssetIds.slice(),
+          audioRefIds: audioRefIds.slice(),
           subjectIds: subjectIds.slice(),
           tool: '',
           toolParams: {},
@@ -2249,6 +2330,22 @@ async function main() {
     console.log('\n  ⌁ 这是本地绿色版：所有画布和素材都在 data\\ 目录，不上传任何云端\n');
     if (process.env.OPEN === '1') openWith('cmd.exe', ['/c', 'start', '', url]);
   });
+
+  // 拉起画布的创作台主程序退出后，画布自动关闭，避免后台残留占用端口与安装目录。
+  const parentPid = parseInt(process.env.HERONBO_PARENT_PID || '0', 10);
+  if (parentPid > 0 && parentPid !== process.pid) {
+    const watchdog = setInterval(() => {
+      let alive = true;
+      try { process.kill(parentPid, 0); } catch (err) { alive = !!(err && err.code !== 'ESRCH'); }
+      if (!alive) {
+        clearInterval(watchdog);
+        logLine('创建画布的主程序已退出，画布后端自动关闭');
+        try { server.close(() => process.exit(0)); } catch (_) {}
+        setTimeout(() => process.exit(0), 1200).unref();
+      }
+    }, 5000);
+    watchdog.unref();
+  }
 
   server.on('error', (error) => {
     if (error.code === 'EADDRINUSE') {
