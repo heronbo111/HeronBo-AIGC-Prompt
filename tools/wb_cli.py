@@ -179,8 +179,9 @@ def _install_bundle_to_local(bundle_app, local_app):
     """把包内 app\\current 原子复制到官方目录，保留同级的登录态/缓存。"""
     if not os.path.isdir(bundle_app):
         return False
-    bundle_exe = os.path.join(bundle_app, "doubao.exe")
-    local_exe = os.path.join(local_app, "doubao.exe")
+    exe_name = "doubao.exe" if os.name == "nt" else "doubao"
+    bundle_exe = os.path.join(bundle_app, exe_name)
+    local_exe = os.path.join(local_app, exe_name)
     if not os.path.isfile(bundle_exe):
         return False
     # 已有同目录 CLI 且比包内文件大（通常是更高版本）时保留用户版本，不覆盖。
@@ -197,6 +198,13 @@ def _install_bundle_to_local(bundle_app, local_app):
         if os.path.isdir(tmp):
             shutil.rmtree(tmp, ignore_errors=True)
         shutil.copytree(bundle_app, tmp)
+        if os.name != "nt":
+            for root_d, dirs_d, files_d in os.walk(tmp):
+                os.chmod(root_d, 0o755)
+                for dd in dirs_d:
+                    os.chmod(os.path.join(root_d, dd), 0o755)
+                for fd in files_d:
+                    os.chmod(os.path.join(root_d, fd), 0o755)
         if os.path.isdir(local_app):
             shutil.rmtree(local_app, ignore_errors=True)
         os.replace(tmp, local_app)
@@ -303,8 +311,10 @@ def resolve(force=False):
         path = ""
         node = ""          # 候选一个都没有时也要有值，不然下面赋值会直接抛异常
         for cand in _candidates():
-            node = os.path.abspath(os.path.join(os.path.dirname(cand), "..", "..",
-                                                "..", "..", "node.exe"))
+            node_dir = os.path.abspath(os.path.join(os.path.dirname(cand), "..", "..", "..", ".."))
+            node = os.path.join(node_dir, "node.exe" if os.name == "nt" else "node")
+            if not os.path.isfile(node) and os.name != "nt":
+                node = os.path.join(node_dir, "bin", "node")
             if not os.path.isfile(node):
                 node = shutil.which("node") or ""
             if node and os.path.isfile(node):

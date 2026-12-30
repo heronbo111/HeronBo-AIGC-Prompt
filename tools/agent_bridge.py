@@ -1475,6 +1475,10 @@ _RUN_CACHE = {"t": 0.0, "keys": [], "active": ""}
 # 用户点「连通测试」或改完配置走 fresh=True 强制重探。
 ROWS_TTL = 20.0
 _ROWS_CACHE = {"t": 0.0, "rows": None}
+_ROWS_LOCK = threading.Lock()
+_ROWS_BG = {"running": False}
+_RUN_LOCK = threading.Lock()
+_RUN_BG = {"running": False}
 
 
 def invalidate_agents():
@@ -1506,16 +1510,9 @@ def _foreground_exe():
         return ""
 
 
-def running_desktop(refresh=6):
-    """哪些 agent 的**桌面客户端正开着**（用于"自动跟随你正在用的软件"）。
-
-    判据是进程名（各适配器的 `proc`，2026-09-16 实测本机是 `WorkBuddy.exe` / `ZCode.exe`）。
-    结果缓存几秒：state 每次刷新都会问，别每次都去 tasklist 拉一遍。
-    `_active` 记的是**前台窗口那个**（更贴近"我此刻在用它"）——多个都开着时优先它。
-    """
+def _compute_running_desktop():
+    """同步跑一次 tasklist 更新运行中客户端缓存（仅首次与后台线程调用）。"""
     now = time.time()
-    if _RUN_CACHE["keys"] and now - _RUN_CACHE["t"] < refresh:
-        return list(_RUN_CACHE["keys"])
     keys, active = [], ""
     if os.name == "nt":
         try:
@@ -1536,6 +1533,34 @@ def running_desktop(refresh=6):
         keys = [active] + [k for k in keys if k != active]
     _RUN_CACHE.update({"t": now, "keys": keys, "active": active})
     return list(keys)
+
+
+def _kick_running_bg():
+    if _RUN_BG["running"]:
+        return
+    _RUN_BG["running"] = True
+
+    def _bg():
+        try:
+            with _RUN_LOCK:
+                _compute_running_desktop()
+        finally:
+            _RUN_BG["running"] = False
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def running_desktop(refresh=6):
+    """哪些 agent 的桌面客户端正开着（自动跟随依据）。已有缓存时过期只后台刷新，不阻塞请求线程。"""
+    now = time.time()
+    if _RUN_CACHE["t"] > 0:
+        if now - _RUN_CACHE["t"] >= refresh:
+            _kick_running_bg()
+        return list(_RUN_CACHE["keys"])
+    with _RUN_LOCK:
+        if _RUN_CACHE["t"] > 0:
+            return list(_RUN_CACHE["keys"])
+        return _compute_running_desktop()
 
 
 def transcript_path(key, cwd, session_id):
@@ -1814,16 +1839,40 @@ def scan_hosts(max_depth=1):
     return out
 
 
-def list_agents(fresh=False):
-    """本机探测结果（**只报盘上真有的**，并区分"测过没有"）。
+def _kick_rows_bg():
+    if _ROWS_BG["running"]:
+        return
+    _ROWS_BG["running"] = True
 
-    每行：key / label / found（盘上有）/ ok（能用＝有且没被实测否掉）/
-          verified（真跑过）/ weak（像是残留或缓存，别太当真）/ why / host / at。
-    没找到的也会返回（found=False），界面把它们收进折叠块并给出装法。
-    """
+    def _bg():
+        try:
+            with _ROWS_LOCK:
+                if time.time() - _ROWS_CACHE["t"] >= ROWS_TTL:
+                    _compute_agent_rows()
+        finally:
+            _ROWS_BG["running"] = False
+
+    threading.Thread(target=_bg, daemon=True).start()
+
+
+def list_agents(fresh=False):
+    """本机探测结果。非 fresh 且已有缓存时立即返回缓存，过期仅后台重探，探测规则不变。"""
     now = time.time()
-    if (not fresh) and _ROWS_CACHE["rows"] is not None and (now - _ROWS_CACHE["t"]) < ROWS_TTL:
+    if fresh:
+        with _ROWS_LOCK:
+            return _compute_agent_rows()
+    if _ROWS_CACHE["rows"] is not None:
+        if now - _ROWS_CACHE["t"] >= ROWS_TTL:
+            _kick_rows_bg()
         return [dict(r) for r in _ROWS_CACHE["rows"]]
+    with _ROWS_LOCK:
+        if _ROWS_CACHE["rows"] is not None:
+            return [dict(r) for r in _ROWS_CACHE["rows"]]
+        return _compute_agent_rows()
+
+
+def _compute_agent_rows():
+    """按各适配器 probe 同步算一轮完整探测列表并写入缓存。"""
     hosts = host_agents()
     live = live_cache()
     rows = []
