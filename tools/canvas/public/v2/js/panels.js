@@ -1062,7 +1062,7 @@ function closeAddMenu() {
   }
 }
 
-function openAddMenu(screenX, screenY, worldPos) {
+function openAddMenu(screenX, screenY, worldPos = null, wireCtx = null) {
   if (Date.now() < addMenuIgnoreUntil) return;
   const menu = $('#addMenu');
   if (!menu) return;
@@ -1070,25 +1070,37 @@ function openAddMenu(screenX, screenY, worldPos) {
     ? { x: Math.round(Number(worldPos.x)), y: Math.round(Number(worldPos.y)) }
     : null;
   const posOpts = (title) => ({ title, ...(pos ? { x: pos.x, y: pos.y } : {}) });
+  const wireSourceId = wireCtx && wireCtx.connectNodeId ? String(wireCtx.connectNodeId) : '';
+  const wireDir = wireCtx && wireCtx.portDir === 'in' ? 'in' : 'out';
+  const pickNew = (kind, title) => {
+    const n = actions.addNode(kind, posOpts(title));
+    if (n && n.id && wireSourceId) {
+      const fromId = wireDir === 'in' ? n.id : wireSourceId;
+      const toId = wireDir === 'in' ? wireSourceId : n.id;
+      const edge = actions.addEdge(fromId, toId, { autoFlip: true });
+      if (edge) M.composer?.refresh?.();
+    }
+    return n;
+  };
 
   menu.textContent = '';
   menu.appendChild(addMenuItem({
     iconName: 'image',
     title: '新建图片卡',
     desc: '用 Seedream 出图，写提示词就能生成',
-    onPick: () => actions.addNode('image', posOpts('新图片')),
+    onPick: () => pickNew('image', '新图片'),
   }));
   menu.appendChild(addMenuItem({
     iconName: 'video',
     title: '新建视频卡',
     desc: '用 Seedance 出片，可以接上一张图当首帧',
-    onPick: () => actions.addNode('video', posOpts('新视频')),
+    onPick: () => pickNew('video', '新视频'),
   }));
   menu.appendChild(addMenuItem({
     iconName: 'text',
     title: '新建文本便签',
     desc: '记文案或提示词，连给别人当参考',
-    onPick: () => actions.addNode('text', posOpts('文本便签')),
+    onPick: () => pickNew('text', '文本便签'),
   }));
   menu.appendChild(addMenuItem({
     iconName: 'upload',
@@ -1098,6 +1110,13 @@ function openAddMenu(screenX, screenY, worldPos) {
       const input = $('#fileInput');
       if (!input) return;
       input.dataset.mode = 'canvas';
+      if (wireSourceId) {
+        input.dataset.wireFrom = wireSourceId;
+        input.dataset.wireDir = wireDir;
+      } else {
+        delete input.dataset.wireFrom;
+        delete input.dataset.wireDir;
+      }
       input.value = '';
       input.click();
     },
@@ -1126,7 +1145,7 @@ function openAddMenu(screenX, screenY, worldPos) {
       }
     },
   }));
-  menu.appendChild(el('div', 'hb-add-tip', '双击画布空白处也能打开'));
+  menu.appendChild(el('div', 'hb-add-tip', wireSourceId ? '选好类型后会自动和刚才那张卡连上线' : '双击画布空白处也能打开'));
 
   menu.classList.remove('hidden');
   $('#railAdd')?.classList.add('menu-open');

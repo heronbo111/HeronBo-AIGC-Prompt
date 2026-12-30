@@ -1446,6 +1446,23 @@ function cancelNode(node) {
 function openNodeMenu(node, x, y) {
   if (!node) return;
   const items = [];
+  if (S.sel && S.sel.size >= 2 && S.sel.has(node.id)) {
+    items.push({ section: `已选中 ${S.sel.size} 张卡 · 批量连线` });
+    items.push({
+      label: '按顺序依次串联',
+      hint: '从左到右 A → B → C，一次 Ctrl+Z 整体撤销',
+      icon: 'link',
+      shortcut: 'Alt+L',
+      onClick: () => { actions.connectSelectedNodes('chain'); },
+    });
+    items.push({
+      label: '全部连向最右侧的卡',
+      hint: '左边的卡都连过去，适合多张参考一起喂给视频卡',
+      icon: 'link',
+      onClick: () => { actions.connectSelectedNodes('toRight'); },
+    });
+    items.push({ sep: true });
+  }
   const assets = nodeAssets(node);
   const isText = node.kind === 'text';
   const isAudio = isAudioCard(node);

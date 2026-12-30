@@ -846,9 +846,11 @@ export function nudgeSelected(dx, dy, { recordHistory = true } = {}) {
   return true;
 }
 
-// 画布内部节点剪贴板只活在内存里，粘贴时再生成新编号
+// 画布内部节点剪贴板只活在内存里；复制时往系统剪贴板写一句说明，用来分辨外部后来复制的文字
 let _nodeClipboard = null;
 let _nodePasteSeq = 0;
+let _nodeClipLabel = '';
+const NODE_CLIP_LABEL_RE = /^画布卡片 ×\d+（回到画布按 Ctrl\+V 粘贴）$/;
 
 export function copySelectedNodes() {
   if (!S.doc || !S.sel.size) return 0;
@@ -858,11 +860,15 @@ export function copySelectedNodes() {
   const innerEdges = (S.doc.edges || []).filter((e) => idSet.has(e.from) && idSet.has(e.to));
   _nodeClipboard = JSON.parse(JSON.stringify({ nodes: picked, edges: innerEdges }));
   _nodePasteSeq = 0;
+  _nodeClipLabel = `画布卡片 ×${picked.length}（回到画布按 Ctrl+V 粘贴）`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(_nodeClipLabel).catch(() => {});
+  }
+  toast(`已复制 ${picked.length} 张卡片，按 Ctrl+V 粘贴`, 'info', 1800);
   return picked.length;
 }
 
-export function pasteCopiedNodes() {
-  if (!S.doc || !_nodeClipboard || !_nodeClipboard.nodes.length) return null;
+function pasteNodeCopies() {
   pushHistory();
   _nodePasteSeq += 1;
   const offset = 48 * _nodePasteSeq;
@@ -886,7 +892,41 @@ export function pasteCopiedNodes() {
   markDirty();
   bus.emit(EV.CANVAS_CHANGED, { structural: true });
   selectNodes(copies.map((c) => c.id));
-  return copies;
+  return { kind: 'nodes', nodes: copies };
+}
+
+function pasteTextAsNote(text, position) {
+  const clean = String(text || '').replace(/\r\n/g, '\n').replace(/^\n+|\n+$/g, '');
+  if (!clean.trim()) return null;
+  const h = Math.min(480, Math.max(180, Math.ceil(clean.length / 20) * 26 + 70));
+  const pos = position
+    ? { x: Math.round(position.x - 160), y: Math.round(position.y - 24) }
+    : null;
+  const node = addNode('text', {
+    text: clean,
+    prompt: clean,
+    title: '文本便签',
+    w: 320,
+    h,
+    position: pos,
+  });
+  if (!node) return null;
+  toast('已把粘贴的文字放进文本便签', 'ok', 1800);
+  return { kind: 'text', node };
+}
+
+export function pasteFromClipboard(clipboardText = '', opts = {}) {
+  if (!S.doc) return { kind: 'none' };
+  const text = String(clipboardText || '');
+  if (_nodeClipboard && _nodeClipboard.nodes.length && (_nodeClipLabel ? text === _nodeClipLabel : !text.trim())) {
+    return pasteNodeCopies();
+  }
+  if (NODE_CLIP_LABEL_RE.test(text.trim())) {
+    toast('卡片复制记录已失效，重新选中卡片复制吧', 'info', 2200);
+    return { kind: 'none' };
+  }
+  const created = pasteTextAsNote(text, opts.position || null);
+  return created || { kind: 'none' };
 }
 
 /* 节点连线时对外提供的参考类型：图片类节点提供图片，视频节点提供视频，音频节点提供音频 */
@@ -1016,6 +1056,52 @@ export function addEdge(fromId, toId, opts = {}) {
     toast('已帮你反过来连：图片给视频当参考（箭头指向收参考的卡）', 'ok', 3600);
   }
   return edge;
+}
+
+/* 多选一键批量连线：chain 从左到右依次串联，toRight 全部连向最右侧那张卡；只记一次历史，可整体撤销 */
+export function connectSelectedNodes(mode = 'chain') {
+  if (!S.doc || !Array.isArray(S.doc.nodes)) return { added: 0, skipped: 0 };
+  const picked = S.doc.nodes.filter((n) => n && S.sel.has(n.id));
+  if (picked.length < 2) {
+    toast('先框选或按住 Ctrl 点选至少 2 张卡片，再一键连线', 'info', 2600);
+    return { added: 0, skipped: 0 };
+  }
+  const sorted = picked.slice().sort((a, b) => {
+    const dx = (Number(a.x) || 0) - (Number(b.x) || 0);
+    if (Math.abs(dx) > 60) return dx;
+    return (Number(a.y) || 0) - (Number(b.y) || 0);
+  });
+  const pairs = [];
+  if (mode === 'toRight') {
+    let target = picked[0];
+    for (const n of picked) {
+      if ((Number(n.x) || 0) >= (Number(target.x) || 0)) target = n;
+    }
+    for (const n of sorted) {
+      if (n.id !== target.id) pairs.push([n.id, target.id]);
+    }
+  } else {
+    for (let i = 0; i < sorted.length - 1; i += 1) pairs.push([sorted[i].id, sorted[i + 1].id]);
+  }
+  pushHistory();
+  let added = 0;
+  for (const [f, t] of pairs) {
+    const chk = checkEdgeConnect(f, t, { autoFlip: true });
+    if (!chk.ok) continue;
+    S.doc.edges.push({ id: uid('e'), from: chk.fromId, to: chk.toId });
+    added += 1;
+  }
+  if (added === 0) {
+    S.history.pop();
+    syncHistoryButtons();
+    toast('这些卡片之间没有能新连的线（可能已连过或方向不合适）', 'info', 3000);
+    return { added: 0, skipped: pairs.length };
+  }
+  markDirty();
+  bus.emit(EV.CANVAS_CHANGED, { structural: true });
+  const skipped = pairs.length - added;
+  toast(skipped > 0 ? `已连好 ${added} 条线（跳过 ${skipped} 条已连或不合适的）` : `已连好 ${added} 条线`, 'ok', 3000);
+  return { added, skipped };
 }
 
 export function reverseEdge(edgeId) {
@@ -1269,7 +1355,20 @@ export function collectEffectiveRefs(targetNode = null, draft = S.composerDraft)
     return true;
   };
   const audioIdsSeen = [];
+  // 已连线的上游节点若曾被 @ 加进手动参考（旧版本图），连线会带入它当前最新的图，旧图不再重复占一个参考位
+  const upstreamStaleIds = new Set();
+  if (targetNode && S.doc) {
+    const upIds = new Set((S.doc.edges || []).filter((e) => e && e.to === targetNode.id).map((e) => String(e.from)));
+    for (const n of (S.doc.nodes || [])) {
+      if (!upIds.has(String(n.id))) continue;
+      const actId = String(getActiveAsset(n)?.id || '');
+      for (const a of nodeAssets(n)) {
+        if (a && a.id && String(a.id) !== actId) upstreamStaleIds.add(String(a.id));
+      }
+    }
+  }
   for (const rid of (draft?.refAssetIds || [])) {
+    if (upstreamStaleIds.has(String(rid || ''))) continue;
     const ak = assetKindOf(rid);
     if (ak === 'audio') {
       if (targetKind === 'video' && countAudio(rid)) push(rid);
@@ -1305,6 +1404,47 @@ export function collectEffectiveRefs(targetNode = null, draft = S.composerDraft)
   const is2 = /2\.0/.test(String(model?.nativeModel || model?.id || ''));
   const maxRefs = model?.kind === 'video' ? (is2 ? 9 : 30) : 30;
   return { assetIds: out.slice(0, maxRefs), allCount: out.length, maxRefs, subjectIds, upstreamInfo, kind: targetKind };
+}
+
+/* 把提示词里的 @节点名 统一换成对应的 @图N 编号；被 @ 但没连线的节点自动把当前图并进参考列表，避免文字残留与参考错号 */
+function resolvePromptMentionsForSubmit(rawPrompt, targetNode, baseRefIds, targetKind) {
+  const refIds = (baseRefIds || []).map((x) => String(x));
+  let text = String(rawPrompt || '');
+  if (!text || !S.doc) return { submitPrompt: text, submitRefIds: refIds };
+
+  const PROTECT_OPEN = '\uE000FIG';
+  const PROTECT_CLOSE = '\uE001';
+  text = text.replace(/@图\s*(\d{1,2})/g, (_, n) => `${PROTECT_OPEN}${Number(n)}${PROTECT_CLOSE}`)
+    .replace(/@(\d{1,2})号图/g, (_, n) => `${PROTECT_OPEN}${Number(n)}${PROTECT_CLOSE}`);
+
+  const candidates = [];
+  for (const n of (S.doc.nodes || [])) {
+    if (!n || n.id === targetNode?.id) continue;
+    const title = String(n.title || '').trim();
+    if (title.length < 2 || /^图\s*\d+$/.test(title)) continue;
+    const a = getActiveAsset(n);
+    if (!a || (a.kind !== 'image' && a.kind !== 'video')) continue;
+    if (targetKind === 'image' && a.kind !== 'image') continue;
+    candidates.push({ title, asset: a });
+  }
+  candidates.sort((x, y) => y.title.length - x.title.length);
+
+  for (const c of candidates) {
+    const needle = '@' + c.title;
+    if (!text.includes(needle)) continue;
+    let idx = refIds.indexOf(String(c.asset.id));
+    if (idx < 0) {
+      if (refIds.length >= 30) continue;
+      refIds.push(String(c.asset.id));
+      idx = refIds.length - 1;
+    }
+    const tag = `${PROTECT_OPEN}${idx + 1}${PROTECT_CLOSE}`;
+    text = text.split(needle).join(tag);
+  }
+
+  const submitPrompt = text
+    .replace(new RegExp(`${PROTECT_OPEN}(\\d+)${PROTECT_CLOSE}`, 'g'), (_, n) => `@图${Number(n)}`);
+  return { submitPrompt, submitRefIds: refIds };
 }
 
 /* ── 生成与工具（两段式强制确认） ── */
@@ -1355,16 +1495,17 @@ export async function requestGenerate(target = null, opts = {}) {
     params,
   });
   promptAssetIds = effRefs.assetIds || [];
-  const isAudioAssetId = (id) => {
+  const kindOfAsset = (id) => {
     const sid = String(id || '');
     const all = (S.allAssets || []).find((a) => a && String(a.id) === sid);
-    if (all) return all.kind === 'audio';
+    if (all) return all.kind || 'image';
     for (const n of (S.doc?.nodes || [])) {
       const hit = nodeAssets(n).find((a) => a && String(a.id) === sid);
-      if (hit) return hit.kind === 'audio';
+      if (hit) return hit.kind || 'image';
     }
-    return false;
+    return 'image';
   };
+  const isAudioAssetId = (id) => kindOfAsset(id) === 'audio';
   const audioRefIds = kind === 'video' ? promptAssetIds.filter(isAudioAssetId).slice(0, 3) : [];
 
   let createdNewNodeId = '';
@@ -1416,15 +1557,23 @@ export async function requestGenerate(target = null, opts = {}) {
   }
   const isJimengReq = String(reqModelId).startsWith('jimeng-cli:');
 
+  const { submitPrompt, submitRefIds: rawSubmitRefIds } = resolvePromptMentionsForSubmit(prompt, targetNode, promptAssetIds, kind);
+  const videoRefMode = kind === 'video' && params.videoRefMode === 'first_last' ? 'first_last' : 'omni';
+  const submitRefIds = videoRefMode === 'first_last'
+    ? rawSubmitRefIds.filter((rid) => kindOfAsset(rid) === 'image').slice(0, 2)
+    : rawSubmitRefIds;
+  if (videoRefMode === 'first_last') audioRefIds.length = 0;
+
   const reqBody = {
     canvasId: S.doc.id,
     nodeId: targetNode.id,
     kind,
-    prompt,
+    prompt: submitPrompt,
     ratio: reqRatio,
     model: reqModelId,
+    videoRefMode,
     subjectIds: targetIsActiveComposer ? (draft?.subjectIds || []) : (targetNode.subjectIds || []),
-    refAssetIds: promptAssetIds,
+    refAssetIds: submitRefIds,
     audioRefAssetIds: audioRefIds,
     params: { ...params, model: reqModelId, ratio: reqRatio, quality: reqQuality, transparent: Boolean(params.transparent && !isJimengReq) },
     engine: (model?.external || isJimengReq) ? 'provider' : 'native',
@@ -1458,6 +1607,7 @@ export async function requestGenerate(target = null, opts = {}) {
         summaryRows.push(['清晰度', qv]);
       }
       if (p.kind === 'video') summaryRows.push(['时长', `${p.duration ?? params.duration} 秒`]);
+      if (p.kind === 'video') summaryRows.push(['参考模式', (p.videoRefMode || videoRefMode) === 'first_last' ? '首尾帧' : '全能参考']);
       summaryRows.push(['张数', `${p.count || params.count || 1} 张`]);
       summaryRows.push(['参考素材', `${p.refCount ?? promptAssetIds.length} 个` + (p.subjectNames?.length ? `（含角色：${p.subjectNames.join('、')}）` : '')]);
       summaryRows.push(['消耗说明', p.costText || (isJimengReq ? (S.nativeStatus?.mock || p.mock ? '演示模式，不扣积分' : '按即梦官方积分规则扣费') : (S.nativeStatus?.mock ? '演示模式，不扣费' : '以豆包页面实际扣费为准'))]);
@@ -1478,10 +1628,11 @@ export async function requestGenerate(target = null, opts = {}) {
       ];
       if (kind === 'video') {
         summaryRows.push(['时长', `${params.duration} 秒`]);
+        summaryRows.push(['参考模式', videoRefMode === 'first_last' ? '首尾帧' : '全能参考']);
         if (model?.hasQualityParam && params.quality) summaryRows.push(['清晰度', params.quality.toUpperCase()]);
       }
       summaryRows.push(['张数', `${params.count} 张`]);
-      summaryRows.push(['参考素材', `${promptAssetIds.length} 个`]);
+      summaryRows.push(['参考素材', `${submitRefIds.length} 个`]);
       summaryRows.push(['消耗说明', S.nativeStatus?.mock ? '演示模式，不扣费' : (kind === 'video' ? (audioRefIds.length > 0 ? '走用量套餐扣点，不扣免费视频次数（以豆包实际扣费为准）' : (S.nativeStatus?.freeCount > 0 ? `预计消耗 1 次免费视频次数（当前剩 ${S.nativeStatus.freeCount} 次）` : '以豆包页面实际扣费为准')) : '以豆包页面实际扣费为准')]);
     }
 

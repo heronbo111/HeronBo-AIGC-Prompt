@@ -839,7 +839,7 @@ class TaskManager {
         task.message = '演示出片完成，正在放进卡片…';
       } else {
         outputs = task.kind === 'video'
-          ? await adapter.generateVideo({ model: task.model, prompt: task.prompt, ratio: task.ratio, quality: task.quality, duration: task.duration, refFiles, onProgress })
+          ? await adapter.generateVideo({ model: task.model, prompt: task.prompt, ratio: task.ratio, quality: task.quality, duration: task.duration, refFiles, videoRefMode: (task.paramsSnapshot && task.paramsSnapshot.videoRefMode) || 'omni', onProgress })
           : await adapter.generateImage({ model: task.model, prompt: task.prompt, ratio: task.ratio, quality: task.quality, count: task.count, refFiles, onProgress });
       }
       if (task.cancelled) return;

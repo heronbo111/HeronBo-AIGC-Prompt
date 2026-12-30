@@ -1544,16 +1544,25 @@ function updateWirePreview(clientX, clientY) {
   else hideWireTip();
 }
 
-function openAddMenuAt(sx, sy, worldPos) {
+function openAddMenuAt(sx, sy, worldPos, wireCtx = null) {
   S.railWorldPos = worldPos;
   if (M.panels && typeof M.panels.openAddMenu === 'function') {
-    M.panels.openAddMenu(sx, sy, worldPos);
+    M.panels.openAddMenu(sx, sy, worldPos, wireCtx);
     return;
   }
+  const spawn = (kind) => {
+    const n = actions.addNode(kind, { position: worldPos });
+    if (n && n.id && wireCtx && wireCtx.connectNodeId) {
+      const otherId = String(wireCtx.connectNodeId);
+      const fromId = wireCtx.portDir === 'in' ? n.id : otherId;
+      const toId = wireCtx.portDir === 'in' ? otherId : n.id;
+      actions.addEdge(fromId, toId, { autoFlip: true });
+    }
+  };
   showMenu({ x: sx, y: sy, width: 0, height: 0 }, [
-    { label: '图片节点', icon: 'image', onClick: () => actions.addNode('image', { position: worldPos }) },
-    { label: '视频节点', icon: 'video', onClick: () => actions.addNode('video', { position: worldPos }) },
-    { label: '文本便签', icon: 'plus', onClick: () => actions.addNode('text', { position: worldPos }) },
+    { label: '图片节点', icon: 'image', onClick: () => spawn('image') },
+    { label: '视频节点', icon: 'video', onClick: () => spawn('video') },
+    { label: '文本便签', icon: 'plus', onClick: () => spawn('text') },
   ]);
 }
 
@@ -1631,7 +1640,23 @@ function finishActive(e = null, cancelled = false) {
     const isClickOnly = Math.hypot(cx - g.startClientX, cy - g.startClientY) < MARQUEE_SLOP_PX && !g.moved;
     const probe = !cancelled && !isClickOnly ? probeWireAt(cx, cy, g) : null;
     clearWireVisual();
-    if (cancelled || isClickOnly || !probe) {
+    if (cancelled) {
+      hideWireTip();
+      return;
+    }
+    if (isClickOnly) {
+      hideWireTip();
+      if (g.portDir === 'out' && g.fromId) {
+        const srcNode = findLiveNode(g.fromId);
+        const wpos = screenToWorld(cx, cy);
+        const spawnWorld = srcNode
+          ? { x: (Number(srcNode.x) || 0) + (Number(srcNode.w) || 320) + 80, y: Number(srcNode.y) || (wpos.y - 24) }
+          : wpos;
+        openAddMenuAt(cx, cy, spawnWorld, { connectNodeId: g.fromId, portDir: 'out' });
+      }
+      return;
+    }
+    if (!probe) {
       hideWireTip();
       return;
     }
@@ -1655,7 +1680,7 @@ function finishActive(e = null, cancelled = false) {
     }
     hideWireTip();
     const wp = screenToWorld(cx, cy);
-    openAddMenuAt(cx, cy, wp);
+    openAddMenuAt(cx, cy, wp, { connectNodeId: g.fromId, portDir: g.portDir });
     return;
   }
 
@@ -2244,6 +2269,13 @@ function onKeyDown(e) {
     e.stopPropagation();
     finishActive(null, true);
     return;
+  }
+  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.repeat && !isEditingTarget(e.target) && !isModalOpen()) {
+    if (e.keyCode === 76 || e.code === 'KeyL' || (e.key || '').toLowerCase() === 'l') {
+      e.preventDefault();
+      actions.connectSelectedNodes('chain');
+      return;
+    }
   }
   if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat && !isEditingTarget(e.target) && !isModalOpen() && !e.isComposing && e.keyCode !== 229) {
     const inUi = e.target instanceof Element && e.target.closest('#topbar, #leftRail, #canvasDock, #composer, .hb-side-drawer, .hb-pop-card, #agentPanel, #ctxMenu');

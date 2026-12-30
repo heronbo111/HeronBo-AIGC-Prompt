@@ -591,6 +591,7 @@ export function normalizeNodeParams(params = {}, kind = 'image') {
     duration,
     count,
     transparent,
+    videoRefMode: k === 'video' && p.videoRefMode === 'first_last' ? 'first_last' : 'omni',
   };
 }
 

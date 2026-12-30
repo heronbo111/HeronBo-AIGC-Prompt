@@ -256,8 +256,8 @@ function buildPrompt(task, refFiles) {
 
   if (refFiles.length) {
     lines.push('');
-    lines.push('参考图（本机文件，请先上传取到 URL，再作为参考图传入；不要凭空描述它们的内容）：');
-    for (const file of refFiles) lines.push(`- ${file}`);
+    lines.push('参考图（编号与提示词里的 @图N 一一对应，本机文件请先上传取到 URL 再按编号传入；不要凭空描述它们的内容）：');
+    refFiles.forEach((file, i) => lines.push(`- 图${i + 1}（@图${i + 1}）：${file}`));
   }
 
   lines.push('');

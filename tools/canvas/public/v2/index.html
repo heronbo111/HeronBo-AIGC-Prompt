@@ -1,10 +1,32 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>HeronBo 画布</title>
-  <script>window.__CANVAS_TOKEN__ = "__TOKEN_VALUE__";</script>
+  <script>
+    window.__CANVAS_TOKEN__ = "__TOKEN_VALUE__";
+    (function () {
+      var t = 'light';
+      try { if (JSON.parse(localStorage.getItem('hb_canvas_ui_prefs_v1') || '{}').theme === 'dark') t = 'dark'; } catch (e) {}
+      document.documentElement.dataset.theme = t;
+    })();
+  </script>
+  <style>
+    html, body { background: #eef4fc; }
+    html[data-theme="dark"], html[data-theme="dark"] body { background: #16202f; }
+  </style>
+  <link rel="modulepreload" href="./js/core.js">
+  <link rel="modulepreload" href="./js/actions.js">
+  <link rel="modulepreload" href="./js/ui-prefs.js">
+  <link rel="modulepreload" href="./js/viewport.js">
+  <link rel="modulepreload" href="./js/nodes.js">
+  <link rel="modulepreload" href="./js/composer.js">
+  <link rel="modulepreload" href="./js/tools.js">
+  <link rel="modulepreload" href="./js/panels.js">
+  <link rel="modulepreload" href="./js/agent.js">
+  <link rel="modulepreload" href="./js/miaoda-dna.js">
+  <link rel="modulepreload" href="./js/tooltips.js">
   <link rel="icon" type="image/png" href="./heronbo-logo.png">
   <link rel="stylesheet" href="./styles/tokens.css">
   <link rel="stylesheet" href="./styles/layout.css">

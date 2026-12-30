@@ -7,6 +7,7 @@ import {
 import * as actions from './actions.js';
 
 M.actions = actions;
+let lastPointerClient = null;
 
 function applyTheme(theme, manual = false) {
   const t = theme === 'dark' ? 'dark' : 'light';
@@ -21,6 +22,7 @@ function applyTheme(theme, manual = false) {
 let _lastWbProjectKey = '';
 let _followTimer = null;
 let _followBusy = false;
+let bootInitialReady = false;
 let _cspOpen = false;
 let _cspFilter = 'all';
 let _cspQuery = '';
@@ -551,6 +553,7 @@ function scheduleFollowProject() {
 }
 
 async function followWorkbenchProject() {
+  if (!bootInitialReady) return;
   if (!UiPrefs.get('followProject', true)) return;
   const ctx = S.workbenchContext || {};
   const wbProj = String(ctx.project || '').trim();
@@ -933,6 +936,10 @@ function bindComposerShellButtons() {
   $('#fileInput')?.addEventListener('change', async (e) => {
     const files = Array.from(e.target.files || []);
     const mode = e.target.dataset.mode || 'canvas';
+    const wireFrom = e.target.dataset.wireFrom || '';
+    const wireDir = e.target.dataset.wireDir || 'out';
+    delete e.target.dataset.wireFrom;
+    delete e.target.dataset.wireDir;
     if (!files.length) return;
     if (mode === 'ref') {
       const assets = await actions.uploadFiles(files, { createNodes: false });
@@ -949,8 +956,18 @@ function bindComposerShellButtons() {
       M.composer?.refresh?.();
       if (added) toast(`已加入 ${added} 个参考素材`);
     } else {
-      const res = await actions.uploadFiles(files, { position: null });
+      const res = await actions.uploadFiles(files, { position: S.railWorldPos || null });
       const cnt = Array.isArray(res) ? res.length : files.length;
+      if (wireFrom && Array.isArray(res)) {
+        let linked = 0;
+        for (const n of res) {
+          if (!n || !n.id) continue;
+          const fromId = wireDir === 'in' ? n.id : wireFrom;
+          const toId = wireDir === 'in' ? wireFrom : n.id;
+          if (actions.addEdge(fromId, toId, { autoFlip: true })) linked++;
+        }
+        if (linked) M.composer?.refresh?.();
+      }
       toast('已上传 ' + cnt + ' 个素材到画布空白处', 'info', 2600);
       S.railWorldPos = null;
     }
@@ -1067,6 +1084,8 @@ function bindKeyboardAndDrop() {
     });
   }
 
+  window.addEventListener('pointermove', (e) => { lastPointerClient = { x: e.clientX, y: e.clientY }; }, { passive: true });
+
   window.addEventListener('paste', (e) => {
     if (isEditingTarget(e.target) || hasVisibleModalLayer()) return;
     const files = Array.from(e.clipboardData?.files || []);
@@ -1075,8 +1094,16 @@ function bindKeyboardAndDrop() {
       actions.uploadFiles(files, {});
       return;
     }
-    const pasted = typeof actions.pasteCopiedNodes === 'function' ? actions.pasteCopiedNodes() : null;
-    if (pasted && pasted.length) e.preventDefault();
+    const text = e.clipboardData?.getData('text/plain') || '';
+    let position = null;
+    if (lastPointerClient) {
+      const over = document.elementFromPoint(lastPointerClient.x, lastPointerClient.y);
+      if (over && !over.closest('#composer, #addMenu, .hb-menu, .hb-modal, .hb-dd-pop')) {
+        position = M.viewport?.screenToWorld ? M.viewport.screenToWorld(lastPointerClient.x, lastPointerClient.y) : null;
+      }
+    }
+    const pasted = typeof actions.pasteFromClipboard === 'function' ? actions.pasteFromClipboard(text, { position }) : null;
+    if (pasted && pasted.kind !== 'none') e.preventDefault();
   });
 }
 
@@ -1174,15 +1201,7 @@ async function boot() {
   const initDir = bootParams.get('project') || bootParams.get('projectDir') || '';
   if (initDir || bootParams.get('projectName')) applyWorkbenchContext({ dir: initDir, project: bootParams.get('projectName') || '', version: bootParams.get('version') || '', wbOrigin: bootParams.get('wbOrigin') || '' });
 
-  // 依次加载底座数据
-  await Promise.allSettled([
-    actions.loadModels({ force: true }),
-    actions.refreshNativeStatus(),
-    actions.refreshSubjects(),
-    actions.refreshAssets(),
-  ]);
-
-  // 按约定顺序初始化 5 个业务模块（模块文件由 AITEAM 并行产出，单个异常不拖垮全局）
+  // 按约定顺序初始化业务模块：先并行拉取全部代码，再按顺序执行 init（单个异常不拖垮全局）
   const initSteps = [
     ['viewport', './viewport.js', 'initViewport'],
     ['nodes', './nodes.js', 'initNodes'],
@@ -1193,9 +1212,14 @@ async function boot() {
     ['miaodaDna', './miaoda-dna.js', 'initMiaodaDna'],
     ['tooltips', './tooltips.js', 'initTooltips'],
   ];
-  for (const [name, path, fnName] of initSteps) {
+  const loadedMods = await Promise.all(initSteps.map(async ([name, path, fnName]) => {
+    try { return { name, path, fnName, mod: await import(path) }; }
+    catch (err) { console.error(`[hb-init] ${name} 代码加载失败`, err); return null; }
+  }));
+  for (const item of loadedMods) {
+    if (!item) continue;
+    const { name, path, fnName, mod } = item;
     try {
-      const mod = await import(path);
       if (typeof mod[fnName] === 'function') await mod[fnName]();
       else if (typeof mod.default === 'function') await mod.default();
       else if (M[name] && typeof M[name] === 'object') { /* 模块顶层已挂载 M[name] */ }
@@ -1207,26 +1231,34 @@ async function boot() {
 
   loadScriptlessIcons();
 
+  // 模型、连接状态、角色和素材库放后台并行拉：不再挡着首屏画布渲染，回来各自用事件刷新界面
+  Promise.allSettled([
+    actions.loadModels({ force: false }),
+    actions.refreshNativeStatus(),
+    actions.refreshSubjects(),
+    actions.refreshAssets(),
+  ]);
+
   try {
     await actions.refreshCanvases();
   } catch (err) {
     toast('连不上画布后台服务，先确认画布窗口已经打开再刷新试试', 'bad', 8000);
   }
 
-  // 选初始画布前先等服务端偏好（跨端口/内嵌 iframe 时靠它拿上次打开的画布与主题），最多等 1.5s
-  await Promise.race([UiPrefs.ready, new Promise((r) => setTimeout(r, 1500))]);
+  // 本地已有缓存偏好先直接用，服务端偏好最多只等 220ms，不拖首屏
+  await Promise.race([UiPrefs.ready, new Promise((r) => setTimeout(r, 220))]);
   applyTheme(UiPrefs.get('theme', 'light') === 'dark' ? 'dark' : 'light', false);
   const params = new URLSearchParams(location.search);
   const wanted = params.get('canvas') || '';
   const inFrameBoot = (() => { try { return window.parent !== window; } catch { return true; } })();
-  if (!wanted && inFrameBoot) {
+  if (!wanted && inFrameBoot && !(S.workbenchContext?.receivedAt)) {
     const beforeAt = Number(S.workbenchContext?.receivedAt) || 0;
     try { window.parent.postMessage({ type: 'hb:canvas-context-request' }, window.location.origin); } catch {}
     await new Promise((resolve) => {
       const t0 = Date.now();
       const tick = () => {
-        if ((Number(S.workbenchContext?.receivedAt) || 0) > beforeAt || Date.now() - t0 >= 500) return resolve();
-        setTimeout(tick, 40);
+        if ((Number(S.workbenchContext?.receivedAt) || 0) > beforeAt || Date.now() - t0 >= 150) return resolve();
+        setTimeout(tick, 15);
       };
       tick();
     });
@@ -1256,8 +1288,9 @@ async function boot() {
     }
   }
 
+  bootInitialReady = true;
   updateEmptyVisibility();
-  bus.emit(EV.MODELS_UPDATED, { models: S.models });
+  if (S.models?.length) bus.emit(EV.MODELS_UPDATED, { models: S.models });
 
   // 每 25 秒轻量查一次豆包连接状态和免费次数；每 5 分钟刷一次实时模型菜单
   setInterval(() => { actions.refreshNativeStatus().catch(() => {}); }, 25000);

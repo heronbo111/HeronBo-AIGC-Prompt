@@ -338,10 +338,17 @@ async function serveStatic(req, res, pathname) {
 
   const ext = path.extname(file).toLowerCase();
   const type = MIME_BY_EXT[ext] || (ext === '.js' ? 'text/javascript; charset=utf-8' : ext === '.css' ? 'text/css; charset=utf-8' : ext === '.svg' ? 'image/svg+xml' : ext === '.json' ? 'application/json; charset=utf-8' : 'application/octet-stream');
+  const etag = `"${stat.size.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
+  const cacheControl = ext === '.js' || ext === '.css' ? 'no-cache' : 'public, max-age=86400';
+  const baseHeaders = { ETag: etag, 'Cache-Control': cacheControl, 'Last-Modified': stat.mtime.toUTCString() };
+  if (String(req.headers['if-none-match'] || '') === etag) {
+    res.writeHead(304, { ...baseHeaders, 'Content-Length': 0 });
+    return res.end();
+  }
   res.writeHead(200, {
+    ...baseHeaders,
     'Content-Type': type,
     'Content-Length': stat.size,
-    'Cache-Control': ext === '.js' || ext === '.css' ? 'no-cache' : 'public, max-age=3600',
   });
   fs.createReadStream(file).pipe(res);
 }
@@ -1640,9 +1647,31 @@ async function handleApi(req, res, url) {
 
     const explicitRefs = Array.isArray(body.refAssetIds) ? body.refAssetIds : (Array.isArray(rawParams.refAssetIds) ? rawParams.refAssetIds : []);
     const extraRefs = Array.isArray(body.extraRefAssetIds) ? body.extraRefAssetIds : [];
-    const candidateRefs = [...explicitRefs, ...extraRefs, ...subjectRefs];
+    const rawCandidateRefs = [...explicitRefs, ...extraRefs, ...subjectRefs];
+    const videoRefMode = (kind === 'video' && String(pickField('videoRefMode') || '') === 'first_last') ? 'first_last' : 'omni';
+    let candidateRefs = rawCandidateRefs;
+    let firstLastSkipped = 0;
+    if (videoRefMode === 'first_last') {
+      const keptIds = [];
+      const seen = new Set();
+      for (const raw of rawCandidateRefs) {
+        const id = String(raw || '').trim();
+        if (!id || seen.has(id)) continue;
+        const a = store.getAsset(id);
+        if (a && (a.kind === 'video' || a.kind === 'audio')) continue;
+        seen.add(id);
+        if (keptIds.length < 2) keptIds.push(id);
+      }
+      const keepSet = new Set(keptIds);
+      candidateRefs = rawCandidateRefs.filter((raw) => keepSet.has(String(raw || '').trim()));
+      const allUniqueCount = new Set(rawCandidateRefs.map((x) => String(x || '').trim()).filter(Boolean)).size;
+      firstLastSkipped = Math.max(0, allUniqueCount - keptIds.length);
+    }
 
     const warnings = [];
+    if (videoRefMode === 'first_last' && firstLastSkipped > 0) {
+      warnings.push(`首尾帧模式只带前 2 张以内的图片（第 1 张首帧、第 2 张尾帧），其余 ${firstLastSkipped} 个参考这次没带`);
+    }
     let normalized = null;
     let effectiveModelId = modelRef.model || rawModel;
     let modelLabel = '';
@@ -1731,9 +1760,33 @@ async function handleApi(req, res, url) {
       if (overCap > 0) warnings.push(`参考素材最多放 ${maxTotal} 个，超出的 ${overCap} 个已略过`);
     }
 
-    const finalPrompt = subjectNames.length
+    let textUpstreamBlock = '';
+    if (body.canvasId && body.nodeId) {
+      try {
+        const tDoc = await store.readCanvas(String(body.canvasId));
+        const fromIds = (tDoc?.edges || []).filter((e) => e && e.to === String(body.nodeId)).map((e) => String(e.from));
+        const texts = [];
+        for (const fid of fromIds) {
+          const un = (tDoc?.nodes || []).find((n) => n && n.id === fid);
+          if (!un) continue;
+          const t = String(un.text || un.content || un.prompt || '').trim();
+          if (t && !texts.includes(t)) texts.push(t.slice(0, 1500));
+        }
+        if (texts.length) textUpstreamBlock = '\n\n参考文案（来自连线文本便签）：\n' + texts.join('\n');
+      } catch {}
+    }
+    let finalPrompt = (subjectNames.length
       ? prompt + '\n\n主体：' + subjectNames.join('、') + '（严格保持该主体的外观 / 长相 / 服饰一致，见参考图）'
-      : prompt;
+      : prompt) + textUpstreamBlock;
+    if (videoRefMode === 'first_last') {
+      if (refAssetIds.length === 0) {
+        warnings.unshift('首尾帧模式需要至少 1 张图片当首帧，先把图片卡连过来或加进参考');
+      } else {
+        finalPrompt += refAssetIds.length > 1
+          ? '\n\n首尾帧约束：严格以第1张参考图作为视频第 0 秒首帧画面，以第2张参考图作为视频最后一帧尾帧画面，中间运动自然过渡。'
+          : '\n\n首尾帧约束：严格以第1张参考图作为视频第 0 秒首帧画面，画面从这张图的构图自然起幅运动。';
+      }
+    }
     const qualityLabel = hasQualityParam ? String(quality || '').toUpperCase() : '';
 
     // 视频挂了声音参考时，不走画布原生直连（原生画布不收音频），自动改走豆包对话 video_generation 通道。
@@ -1770,6 +1823,7 @@ async function handleApi(req, res, url) {
         } catch {}
       }
     }
+    if (videoRefMode === 'first_last') audioCandidateSet.clear();
     const hasAudioRef = kind === 'video' && !modelRef.external && audioCandidateSet.size > 0;
     const audioRefIds = hasAudioRef ? Array.from(audioCandidateSet).slice(0, 3) : [];
     const checkDialogCliReady = () => {
@@ -1825,6 +1879,12 @@ async function handleApi(req, res, url) {
           try {
             const djSt = await dreaminaCli.state(false);
             if (djSt && !djSt.loggedIn) warnings.push('即梦积分账号还没登录或登录已过期，请先登录即梦账号');
+            if (videoRefMode === 'first_last' && djSt && Array.isArray(djSt.models)) {
+              const djM = djSt.models.find((m) => m && m.id === modelRef.fullId);
+              if (djM && Array.isArray(djM.modes) && djM.modes.length && !djM.modes.includes('first_last_frame')) {
+                warnings.push('当前选的即梦模型不支持首尾帧，换个带首尾帧的模型或切回全能参考');
+              }
+            }
           } catch {}
         }
       }
@@ -1841,6 +1901,7 @@ async function handleApi(req, res, url) {
           duration: kind === 'video' ? duration : (Number(duration) || 10),
           count: kind === 'image' ? count : 1,
           transparent,
+          videoRefMode,
           audioRefIds: audioRefIds.slice(),
           refCount: refAssetIds.length,
           refAssetIds: refAssetIds.slice(),
@@ -1867,6 +1928,21 @@ async function handleApi(req, res, url) {
     if (hasAudioRef) {
       const cliErr = checkDialogCliReady();
       if (cliErr) return json(res, 502, { ok: false, error: cliErr, message: cliErr });
+    }
+    if (videoRefMode === 'first_last' && refAssetIds.length < 1) {
+      const msg = '首尾帧模式需要至少 1 张图片当首帧，先把图片卡连过来或加进参考再生成';
+      return json(res, 400, { ok: false, error: msg, message: msg });
+    }
+    if (videoRefMode === 'first_last' && modelRef.providerId === 'jimeng-cli') {
+      let unsupportedMsg = '';
+      try {
+        const djSt2 = await dreaminaCli.state(false);
+        const djM2 = (djSt2 && Array.isArray(djSt2.models) ? djSt2.models : []).find((m) => m && m.id === modelRef.fullId);
+        if (djM2 && Array.isArray(djM2.modes) && djM2.modes.length && !djM2.modes.includes('first_last_frame')) {
+          unsupportedMsg = '当前选的即梦模型不支持首尾帧，请换个带首尾帧的模型，或切回全能参考';
+        }
+      } catch {}
+      if (unsupportedMsg) return json(res, 400, { ok: false, error: unsupportedMsg, message: unsupportedMsg });
     }
 
     if (targetEngine === 'native' && process.env.HERONBO_NATIVE_MOCK !== '1') {
@@ -1898,6 +1974,7 @@ async function handleApi(req, res, url) {
       count: kind === 'image' ? count : 1,
       duration: kind === 'video' ? duration : (Number(duration) || 10),
       transparent,
+      videoRefMode: kind === 'video' ? videoRefMode : 'omni',
     };
     const keepNodeModel = body.keepNodeModel === true;
     const persistModel = String(body.nativeModelId || (targetNode && targetNode.params && targetNode.params.model) || 'seedream_5.5');
@@ -1955,6 +2032,7 @@ async function handleApi(req, res, url) {
         count: kind === 'image' ? count : 1,
         duration: nodeParams.duration,
         transparent,
+        videoRefMode,
         refAssetIds: refAssetIds.slice(),
         audioRefIds: audioRefIds.slice(),
         dialogRefAssetIds: hasAudioRef ? refAssetIds.slice() : [],
@@ -1972,6 +2050,7 @@ async function handleApi(req, res, url) {
           count: kind === 'image' ? count : 1,
           duration: nodeParams.duration,
           transparent,
+          videoRefMode,
           refAssetIds: refAssetIds.slice(),
           audioRefIds: audioRefIds.slice(),
           subjectIds: subjectIds.slice(),

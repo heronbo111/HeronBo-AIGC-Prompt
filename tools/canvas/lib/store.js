@@ -433,6 +433,7 @@ class Store {
       duration: Number.isFinite(duration) && duration > 0 ? Math.min(30, Math.max(4, Math.round(duration))) : 10,
       transparent: Boolean(source.transparent),
       resolution: typeof source.resolution === 'string' ? source.resolution.trim().slice(0, 20) : '',
+      videoRefMode: source.videoRefMode === 'first_last' ? 'first_last' : 'omni',
     };
   }
 

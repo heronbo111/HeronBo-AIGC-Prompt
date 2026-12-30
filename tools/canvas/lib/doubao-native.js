@@ -110,7 +110,8 @@ window.__hbMod = (() => {
     const ur = (r.uploadResult && typeof r.uploadResult === 'object') ? Object.assign({}, r.uploadResult) : {};
     const tp = (r.task && r.task.params) || {};
     if (!ur.Uri && !ur.uri) {
-      const u = r.Uri || r.uri || r.ImageUri || tp.uri || r.fileKey || '';
+      const rd = (r.data && typeof r.data === 'object') ? r.data : {};
+      const u = r.Uri || r.uri || r.ImageUri || tp.uri || r.fileKey || rd.Uri || rd.uri || rd.ImageUri || r.image?.uri || '';
       if (u) ur.Uri = u;
     }
     if (!ur.Vid && !ur.vid) {
@@ -217,13 +218,28 @@ window.__hbMod = (() => {
         }, 240000);
         const cb = {
           progress() {},
-          complete(r) { done(true, normUploadRes(r)); },
+          complete(r) {
+            const norm = normUploadRes(r);
+            const ur = (norm && norm.uploadResult) || (norm && norm.data && norm.data.uploadResult) || {};
+            const hasId = Boolean(ur.Uri || ur.uri || ur.Vid || ur.vid || norm?.Uri || norm?.uri || norm?.vid);
+            if (hasId) done(true, norm);
+          },
           error(e) { done(false, e instanceof Error ? e : new Error((e && (e.message || (e.extra && e.extra.message))) || '文件上传失败')); },
         };
         const opts = {};
         if (ctrl.signal) opts.signal = ctrl.signal;
-        Promise.resolve(uploader.upload(file, cb, opts)).then(
-          (r) => { if (r) done(true, normUploadRes(r)); },
+        let p = null;
+        try { p = uploader.upload(file, cb, opts); } catch (e) { done(false, e); return; }
+        if (!p || typeof p.then !== 'function') return;
+        // 豆包 uploader.upload 的 Promise 会先返回任务编号字符串，真正结果走 complete 回调，不能被字符串抢先结束
+        Promise.resolve(p).then(
+          (r) => {
+            if (r === null || r === undefined) { done(false, new Error('上传没有启动成功，请确认豆包已登录后再点重试')); return; }
+            if (typeof r !== 'object') return;
+            const norm = normUploadRes(r);
+            const ur = (norm && norm.uploadResult) || (norm && norm.data && norm.data.uploadResult) || {};
+            if (ur.Uri || ur.uri || ur.Vid || ur.vid) done(true, norm);
+          },
           (e) => done(false, e)
         );
       });
@@ -963,6 +979,7 @@ class DoubaoNativeBridge {
         if (!u) throw new Error('视频上传器初始化失败');
         window.__hbNativeUploaderVideo = u;
       } else {
+        await svc.initUploader({});
         const u = await svc.getUploader('image');
         if (!u) throw new Error('图片上传器初始化失败');
         window.__hbNativeUploaderImage = u;
@@ -1050,13 +1067,15 @@ class DoubaoNativeBridge {
           }
 
           if (!window.__hbNativeUploaderImage) {
+            await svc.initUploader({});
             window.__hbNativeUploaderImage = await svc.getUploader('image');
           }
           const uploader = window.__hbNativeUploaderImage;
           const res = await window.__hbMod.uploadFile(uploader, file);
           const ur = (res && res.uploadResult) || (res && res.data && res.data.uploadResult) || {};
-          const uri = String(ur.Uri || ur.ImageUri || res?.Uri || res?.ImageUri || res?.uri || res?.oid || '').trim();
-          if (!uri) throw new Error('图片上传没有返回 uri');
+          const rd = (res && res.data) || {};
+          const uri = String(ur.Uri || ur.ImageUri || res?.Uri || res?.ImageUri || res?.uri || res?.oid || rd.Uri || rd.uri || res?.image?.uri || '').trim();
+          if (!uri) throw new Error('图片传上去了但没拿到图片地址，请点重试再传一次');
           let url = '';
           try {
             const rs = await window.__hbMod.resource();
@@ -1337,6 +1356,14 @@ class DoubaoNativeBridge {
 
     let prompt = String(opts.prompt || '');
     prompt = prompt.replace(/@图\s*(\d{1,2})/g, (_, n) => `{{ref:${Number(n)}}}`).replace(/@(\d{1,2})号图/g, (_, n) => `{{ref:${Number(n)}}}`);
+    if (Array.isArray(refs) && refs.length) {
+      // 附件每张图都要在 prompt 里有对应占位符：没引用到的编号在末尾补一次，避免豆包把未引用附件再挂一遍参考
+      const used = new Set();
+      for (const m of prompt.matchAll(/\{\{ref:(\d+)\}\}/g)) used.add(Number(m[1]));
+      const missing = [];
+      for (let i = 1; i <= refs.length; i++) if (!used.has(i)) missing.push(`{{ref:${i}}}`);
+      if (missing.length) prompt = prompt.trimEnd() + '\n参考图：' + missing.join('、');
+    }
 
     const built = this._buildOperation({ ...opts, kind, prompt }, model, refs);
     const container = await this.ensureContainer();

@@ -311,6 +311,7 @@ function toCatalogModels(data) {
     counts: item.counts.slice(),
     ratios: item.ratios.slice(),
     duration: item.duration,
+    modes: Object.keys(item.modes || {}),
     external: true,
     available: Boolean(data.loggedIn),
   }));
@@ -390,13 +391,18 @@ async function uploadResource(file, projectId) {
   return rid;
 }
 
-function pickMode(desc, kind, refCount) {
+function pickMode(desc, kind, refCount, videoRefMode = 'omni') {
   if (kind === 'image') {
     if (refCount > 0) {
       if (desc.modes.i2i) return 'i2i';
       throw new Error(`即梦模型「${desc.label}」不支持参考图，去掉上游参考图或换一个模型`);
     }
     return desc.modes.t2i ? 't2i' : 'i2i';
+  }
+  if (videoRefMode === 'first_last') {
+    if (!desc.modes.first_last_frame) throw new Error(`即梦模型「${desc.label}」不支持首尾帧，换个带首尾帧的模型或切回全能参考`);
+    if (refCount < 1) throw new Error('首尾帧模式需要至少 1 张图片当首帧，先把图片连过来或加进参考');
+    return 'first_last_frame';
   }
   if (refCount === 0) {
     if (desc.modes.t2v) return 't2v';
@@ -452,7 +458,7 @@ class DreaminaCliProvider {
   generateImage(options) { return this.generate('image', options || {}); }
   generateVideo(options) { return this.generate('video', options || {}); }
 
-  async generate(kind, { model, prompt, ratio, quality, count, duration, refFiles = [], onProgress = () => {} }) {
+  async generate(kind, { model, prompt, ratio, quality, count, duration, refFiles = [], videoRefMode = 'omni', onProgress = () => {} }) {
     let data = await loadModels();
     let desc = (data.items || []).find((item) => item.kind === kind && item.model === model);
     if (!desc) {
@@ -466,7 +472,11 @@ class DreaminaCliProvider {
 
     const project = await ensureProject(this.dataDir);
     const refs = [];
-    const usableRefs = (Array.isArray(refFiles) ? refFiles : []).slice(0, Math.max(0, desc.maxRefs || 0));
+    const isFirstLast = kind === 'video' && videoRefMode === 'first_last';
+    const imgExtRe = /\.(png|jpe?g|webp|gif|bmp)$/i;
+    const usableRefs = (Array.isArray(refFiles) ? refFiles : [])
+      .filter((f) => !isFirstLast || imgExtRe.test(String(f)))
+      .slice(0, isFirstLast ? 2 : Math.max(0, desc.maxRefs || 0));
     if (usableRefs.length) {
       onProgress(`正在把 ${usableRefs.length} 个参考素材交给即梦…`);
       for (const file of usableRefs) {
@@ -476,7 +486,7 @@ class DreaminaCliProvider {
       }
     }
 
-    const mode = pickMode(desc, kind, refs.length);
+    const mode = pickMode(desc, kind, refs.length, videoRefMode);
     const spec = desc.modes[mode] || {};
     const ratioOut = pickRatio(spec, desc, ratio);
     const resolutionOut = pickResolution(spec, desc, quality);
@@ -515,7 +525,7 @@ class DreaminaCliProvider {
     if (ceiling > 0) args.push('--credit-ceiling', String(ceiling));
     args.push('--non-interactive', '--format', 'json');
 
-    onProgress(kind === 'video' ? '即梦画布 CLI 正在提交视频任务…' : '即梦画布 CLI 正在提交图片任务…');
+    onProgress(kind === 'video' ? (mode === 'first_last_frame' ? '即梦正在按首尾帧模式提交视频…' : '即梦正在按全能参考提交视频…') : '即梦正在提交图片任务…');
     const created = await run(args, 180000);
     const createdEnv = parseEnvelope(created.stdout) || parseEnvelope(created.stderr);
     const needsApproval = created.code === 10

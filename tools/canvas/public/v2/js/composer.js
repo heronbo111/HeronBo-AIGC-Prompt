@@ -236,7 +236,7 @@ function buildRefEntries(eff) {
   return eff.entries.map((entry) => {
     const id = entry.id;
     let sourceType = 'extra';
-    let sourceLabel = `参考图 ${entry.index + 1}`;
+    let sourceLabel = plainText(entry.asset?.name || `参考 ${entry.index + 1}`);
     let removable = false;
     let removeKind = '';
     let removeId = '';
@@ -244,14 +244,14 @@ function buildRefEntries(eff) {
     let upstream = null;
     if (manualSet.has(id)) {
       sourceType = 'manual';
-      sourceLabel = `参考图 ${entry.index + 1}`;
+      sourceLabel = '手动';
       removable = true;
       removeKind = 'manual';
       removeId = id;
     } else if (subjectAssetSource.has(id)) {
       const subj = subjectAssetSource.get(id);
       sourceType = 'subject';
-      sourceLabel = `角色 · ${plainText(subj.name || '主体')}`;
+      sourceLabel = plainText(subj.name || '角色');
       removable = true;
       removeKind = 'subject';
       removeId = String(subj.id);
@@ -259,7 +259,10 @@ function buildRefEntries(eff) {
     } else if (upstreamByAsset.has(id)) {
       const info = upstreamByAsset.get(id);
       sourceType = 'upstream';
-      sourceLabel = `来自连线 · ${plainText(info?.node?.title || '上游卡片')}`;
+      sourceLabel = '连线';
+      removable = true;
+      removeKind = 'upstream';
+      removeId = String(info?.node?.id || '');
       upstream = info;
     }
     return {
@@ -275,14 +278,15 @@ function buildRefEntries(eff) {
   });
 }
 
-function renderRefHtml(entry) {
+function renderRefHtml(entry, fl = null) {
   const asset = entry.asset;
-  const label = plainText(entry.sourceLabel || `参考图 ${entry.index + 1}`);
-  const name = asset ? plainText(asset.name || '') : '';
-  const tips = [label];
-  if (name) tips.push(name);
-  if (entry.removable) tips.push(entry.removeKind === 'subject' ? '点右上角 × 去掉这个角色' : '点右上角 × 移除这个参考');
-  else if (entry.sourceType === 'upstream') tips.push('来自连线，断开连线后会自动移除');
+  const label = plainText(entry.sourceLabel || '参考');
+  const name = entry.sourceType === 'upstream' ? plainText(entry.upstream?.node?.title || '') : (asset ? plainText(asset.name || '') : '');
+  const tips = [`图${entry.index + 1}（${label}）`, `写 @图${entry.index + 1} 引用这张`];
+  if (name) tips.push(`来自「${name}」`);
+  if (entry.removable) {
+    tips.push(entry.removeKind === 'subject' ? '点右上角 × 去掉这个角色' : (entry.removeKind === 'upstream' ? '点右上角 × 移除参考并断开连线' : '点右上角 × 移除这个参考'));
+  }
   const title = tips.join(' · ');
 
   let mediaHtml = `<span class="hb-ref-ph">${icon(asset?.kind === 'video' ? 'video' : (asset?.kind === 'audio' ? 'audio' : 'image'), 18)}</span>`;
@@ -302,13 +306,15 @@ function renderRefHtml(entry) {
   const durationHtml = asset && asset.kind === 'video' && Number(asset.duration) > 0
     ? `<span class="hb-ref-dur">${esc(fmtDuration(asset.duration))}</span>`
     : '';
+  const removeTitle = entry.removeKind === 'subject' ? '去掉这个角色' : (entry.removeKind === 'upstream' ? '移除参考并断开这条连线' : '移除这个参考');
   const removeHtml = entry.removable
-    ? `<button type="button" class="hb-ref-x" data-ref-remove="${esc(entry.removeKind)}" data-ref-id="${esc(entry.removeId)}" title="${entry.removeKind === 'subject' ? '去掉这个角色' : '移除这个参考'}" aria-label="${entry.removeKind === 'subject' ? '去掉这个角色' : '移除这个参考'}">${icon('x', 11)}</button>`
+    ? `<button type="button" class="hb-ref-x" data-ref-remove="${esc(entry.removeKind)}" data-ref-id="${esc(entry.removeId)}" title="${removeTitle}" aria-label="${removeTitle}">${icon('x', 11)}</button>`
     : '';
+  const numHtml = entry.index >= 0 ? `<span class="hb-ref-num">图${entry.index + 1}</span>` : '';
 
-  return `<div class="hb-ref ${entry.removable ? 'has-remove' : ''} ${asset && asset.kind === 'video' ? 'is-video' : ''}" title="${esc(title)}">
-    ${mediaHtml}${playHtml}${durationHtml}
-    <span class="hb-ref-tag">${esc(label)}</span>
+  return `<div class="hb-ref ${entry.removable ? 'has-remove' : ''} ${asset && asset.kind === 'video' ? 'is-video' : ''} ${fl && fl.dim ? 'is-dim' : ''}" title="${esc(fl ? fl.tip : title)}">
+    ${mediaHtml}${playHtml}${durationHtml}${numHtml}
+    <span class="hb-ref-tag ${fl && !fl.dim ? 'is-fl' : ''}">${esc(fl ? fl.tag : label)}</span>
     ${removeHtml}
   </div>`;
 }
@@ -319,8 +325,24 @@ function renderRefs() {
   const lookup = makeAssetLookup();
   const eff = getEffectiveRefs(lookup);
   const entries = buildRefEntries(eff);
+  const flActive = draftKind() === 'video' && S.composerDraft?.params?.videoRefMode === 'first_last';
+  let flImgCount = 0;
+  const flById = new Map();
+  if (flActive) {
+    for (const entry of entries) {
+      const k = entry.asset?.kind || 'image';
+      if (k !== 'video' && k !== 'audio') {
+        flImgCount += 1;
+        if (flImgCount === 1) flById.set(entry.id, { tag: '首帧', dim: false, tip: `图${entry.index + 1} 作为首帧 · 首尾帧模式用这张图当第 0 秒画面` });
+        else if (flImgCount === 2) flById.set(entry.id, { tag: '尾帧', dim: false, tip: `图${entry.index + 1} 作为尾帧 · 首尾帧模式用这张图当最后一帧` });
+        else flById.set(entry.id, { tag: '略过', dim: true, tip: '首尾帧模式只带前 2 张图片，这张这次不参与生成（切回全能参考即可恢复）' });
+      } else {
+        flById.set(entry.id, { tag: '略过', dim: true, tip: '首尾帧模式不带视频或声音参考，切回全能参考即可恢复' });
+      }
+    }
+  }
 
-  dom.refs.innerHTML = entries.map(renderRefHtml).join('');
+  dom.refs.innerHTML = entries.map((entry) => renderRefHtml(entry, flActive ? (flById.get(entry.id) || null) : null)).join('');
   const has = entries.length > 0;
   dom.refs.classList.toggle('hidden', !has);
   dom.refBar?.classList.toggle('is-empty', !has);
@@ -330,6 +352,11 @@ function renderRefs() {
     const overflow = Math.max(0, (Number(eff.allCount) || 0) - maxRefs);
     if (has || overflow > 0) {
       refCountEl.classList.remove('hidden');
+      if (flActive) {
+        refCountEl.textContent = `首尾帧参考 ${Math.min(flImgCount, 2)}/2`;
+        refCountEl.classList.toggle('warn', flImgCount === 0 || entries.length > flImgCount);
+        refCountEl.title = flImgCount === 0 ? '首尾帧模式至少放 1 张图片当首帧' : '第 1 张图片作首帧、第 2 张作尾帧，标「略过」的参考本次不带';
+      } else {
       refCountEl.textContent = overflow > 0
         ? `参考 ${entries.length}/${maxRefs} · 已忽略 ${overflow} 个`
         : `参考 ${entries.length}/${maxRefs}`;
@@ -337,6 +364,7 @@ function renderRefs() {
       refCountEl.title = overflow > 0
         ? `这个模型最多能放 ${maxRefs} 个参考，超出的 ${overflow} 个这次不参与生成`
         : `当前模型最多能放 ${maxRefs} 个参考，输入 @ 可以在提示词里引用某一号参考图`;
+      }
     } else {
       refCountEl.classList.add('hidden');
       refCountEl.textContent = '';
@@ -363,6 +391,13 @@ function removeReference(kind, id) {
       const next = target.subjectIds.filter((x) => String(x) !== rawId);
       try { actions.updateNode(target.id, { subjectIds: next }, { history: false, silent: true }); } catch {}
     }
+  } else if (kind === 'upstream') {
+    const target = activeTargetNode();
+    if (!target || !S.doc) return;
+    const hitEdges = (S.doc.edges || []).filter((e) => e && e.from === rawId && e.to === target.id);
+    if (!hitEdges.length) return;
+    for (const e of hitEdges) actions.removeEdge(e.id);
+    toast('已移除这个参考并断开连线', 'info', 2200);
   } else {
     return;
   }
@@ -476,6 +511,12 @@ function renderParams() {
       <span class="hb-pchip-label">${Number(params.duration) || 10} 秒</span>
       <span class="hb-chip-caret">${icon('chevronDown', 11)}</span>
     </button>`);
+    const vRefMode = params.videoRefMode === 'first_last' ? 'first_last' : 'omni';
+    parts.push(`<button type="button" class="hb-chip hb-pchip ${vRefMode === 'first_last' ? 'active' : ''}" data-hb-param="videoRefMode" title="视频参考模式：全能参考可混放多素材；首尾帧只用前 2 张图分别作首帧和尾帧" aria-haspopup="menu">
+      <span class="hb-pchip-ic" data-tone="ratio">${icon('grid', 13)}</span>
+      <span class="hb-pchip-label">${vRefMode === 'first_last' ? '首尾帧' : '全能参考'}</span>
+      <span class="hb-chip-caret">${icon('chevronDown', 11)}</span>
+    </button>`);
   } else {
     parts.push(`<button type="button" class="hb-chip hb-pchip" data-hb-param="count" title="一次生成几张：${Number(params.count) || 1} 张" aria-haspopup="menu">
       <span class="hb-pchip-ic" data-tone="count">${icon('image', 13)}</span>
@@ -525,6 +566,7 @@ function applyParam(type, rawValue) {
   else if (type === 'duration') d.params.duration = Number(rawValue) || 10;
   else if (type === 'count') d.params.count = Number(rawValue) || 1;
   else if (type === 'transparent') d.params.transparent = Boolean(rawValue);
+  else if (type === 'videoRefMode') d.params.videoRefMode = rawValue === 'first_last' ? 'first_last' : 'omni';
   else return;
 
   d.params = normalizeNodeParams(d.params, kind);
@@ -534,6 +576,7 @@ function applyParam(type, rawValue) {
 
   closePopover();
   renderParams();
+  if (type === 'videoRefMode') renderRefs();
   updateSendState();
   scheduleBoundNodeSync(120);
 }
@@ -691,6 +734,22 @@ function buildModelPopoverHtml() {
   </div>`).join('');
 }
 
+function buildVideoRefModePopoverHtml() {
+  const cur = S.composerDraft.params?.videoRefMode === 'first_last' ? 'first_last' : 'omni';
+  const opts = [
+    { v: 'omni', label: '全能参考', desc: '可混放多张图、视频、声音一起当参考' },
+    { v: 'first_last', label: '首尾帧', desc: '第 1 张图作首帧、第 2 张作尾帧，只放 1 张就是单首帧' },
+  ];
+  const items = opts.map((o) => {
+    const on = o.v === cur;
+    return `<button type="button" class="hb-dd-item ${on ? 'on' : ''}" data-dd-value="${o.v}" role="menuitemradio" aria-checked="${on}">
+      <span class="hb-dd-main"><span class="hb-dd-name">${esc(o.label)}</span><span style="display:block;font-size:11px;opacity:.68;margin-top:2px;line-height:1.4">${esc(o.desc)}</span></span>
+      <span class="hb-dd-side">${on ? `<span class="hb-dd-check">${icon('check', 15)}</span>` : ''}</span>
+    </button>`;
+  }).join('');
+  return `<div class="hb-dd-head"><span class="hb-dd-head-title">视频参考模式</span></div><div class="hb-dd-group">${items}</div>`;
+}
+
 function buildRatioPopoverHtml() {
   const kind = draftKind();
   const params = normalizeNodeParams(S.composerDraft.params, kind);
@@ -772,12 +831,13 @@ function openPopover(type, anchor) {
   else if (type === 'quality') html = buildQualityPopoverHtml();
   else if (type === 'count') html = buildCountPopoverHtml();
   else if (type === 'duration') html = buildDurationPopoverHtml();
+  else if (type === 'videoRefMode') html = buildVideoRefModePopoverHtml();
   else return;
 
   popoverState = { type, anchor };
   popoverEl.className = `hb-pop-card hb-dd hb-dd-${type}`;
   popoverEl.innerHTML = html;
-  popoverEl.setAttribute('aria-label', type === 'model' ? '选择模型' : type === 'ratio' ? '选择画幅比例' : type === 'quality' ? '选择清晰度' : type === 'count' ? '选择张数' : '选择视频时长');
+  popoverEl.setAttribute('aria-label', type === 'model' ? '选择模型' : type === 'ratio' ? '选择画幅比例' : type === 'quality' ? '选择清晰度' : type === 'videoRefMode' ? '视频参考模式' : type === 'count' ? '选择张数' : '选择视频时长');
   popoverEl.classList.remove('hidden');
   anchor.classList.add('active');
   anchor.setAttribute('aria-expanded', 'true');
@@ -1059,7 +1119,7 @@ function flushBoundSync() {
   const np = node.params || {};
   let changed = String(node.prompt || '') !== patch.prompt || !sameList(node.subjectIds, patch.subjectIds);
   if (patch.params) {
-    const keys = ['model', 'ratio', 'quality', 'count', 'duration', 'transparent'];
+    const keys = ['model', 'ratio', 'quality', 'count', 'duration', 'transparent', 'videoRefMode'];
     changed = changed || String(node.ratio || '') !== String(patch.ratio || '')
       || keys.some((k) => String(np[k] ?? '') !== String(patch.params[k] ?? ''));
   }
@@ -1454,7 +1514,7 @@ function bindEvents() {
       const type = popoverState.type;
       if (type === 'model') {
         applyModel(value);
-      } else if (type === 'ratio' || type === 'quality' || type === 'count') {
+      } else if (type === 'ratio' || type === 'quality' || type === 'count' || type === 'videoRefMode') {
         applyParam(type, type === 'count' ? Number(value) : value);
       }
     });
